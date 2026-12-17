@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>restic-directadmin-backup</title>
+<meta name="description" content="Per-site restic backups for DirectAdmin, Apache and nginx servers, with database dumps, S3 offsite copy and an interactive restore menu.">
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #2a313c; --text: #e6edf3; --muted: #8b98a8;
+    --accent: #3fb6a8; --accent2: #7ee0d3; --warn: #e3b341; --code: #0a0e14;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f7f9fb; --panel: #ffffff; --line: #dde3ea; --text: #17202a; --muted: #566475;
+            --accent: #0f8f82; --accent2: #0a6f65; --warn: #a06a00; --code: #eef2f6; }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 var(--sans); }
+  a { color: var(--accent2); text-decoration: none; } a:hover { text-decoration: underline; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 20px; }
+  nav { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(10px); background: color-mix(in srgb, var(--bg) 82%, transparent); border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; gap: 22px; height: 56px; }
+  nav .brand { font: 600 15px var(--mono); color: var(--text); }
+  nav .brand b { color: var(--accent); }
+  nav .links { margin-left: auto; display: flex; gap: 18px; font-size: 14px; }
+  nav .links a { color: var(--muted); } nav .links a:hover { color: var(--text); text-decoration: none; }
+  .hero { padding: 84px 0 56px; }
+  .eyebrow { font: 500 13px var(--mono); color: var(--accent); letter-spacing: .08em; text-transform: uppercase; }
+  h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.08; margin: 14px 0 18px; letter-spacing: -.02em; }
+  h1 span { color: var(--accent); }
+  .lead { font-size: 19px; color: var(--muted); max-width: 640px; margin: 0 0 30px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn { display: inline-block; padding: 11px 18px; border-radius: 8px; font-weight: 600; font-size: 15px; border: 1px solid var(--line); color: var(--text); background: var(--panel); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #04211e; }
+  .btn:hover { text-decoration: none; filter: brightness(1.08); }
+  .term { margin-top: 44px; background: var(--code); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .term .bar { display: flex; align-items: center; gap: 7px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .term .bar i { width: 11px; height: 11px; border-radius: 50%; background: var(--line); display: block; }
+  .term .bar span { margin-left: 8px; font: 12px var(--mono); color: var(--muted); }
+  pre { margin: 0; padding: 18px 20px; overflow-x: auto; font: 14px/1.7 var(--mono); }
+  .c { color: var(--muted); } .g { color: var(--accent2); } .y { color: var(--warn); }
+  .copy { position: relative; }
+  .copy button { position: absolute; top: 10px; right: 10px; font: 12px var(--mono); padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; }
+  .copy button:hover { color: var(--text); }
+  section { padding: 56px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 28px; letter-spacing: -.01em; margin: 0 0 8px; }
+  .sub { color: var(--muted); margin: 0 0 30px; max-width: 640px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .tag { display: inline-block; font: 12px var(--mono); color: var(--accent); margin-bottom: 8px; }
+  .flow { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 14px; align-items: stretch; }
+  .flow .arrow { align-self: center; color: var(--accent); font: 22px var(--mono); }
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .box h3 { margin: 0 0 8px; font-size: 15px; } .box ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
+  .box.hl { border-color: var(--accent); }
+  .steps { counter-reset: s; display: grid; gap: 14px; }
+  .step { display: grid; grid-template-columns: 38px 1fr; gap: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .step::before { counter-increment: s; content: counter(s); width: 38px; height: 38px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); display: grid; place-items: center; font: 600 15px var(--mono); }
+  .step h3 { margin: 0 0 4px; font-size: 16px; } .step p { margin: 0; color: var(--muted); font-size: 15px; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; }
+  td:first-child { white-space: nowrap; }
+  code { font: 13.5px var(--mono); background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+  .note { border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); padding: 14px 18px; border-radius: 0 10px 10px 0; color: var(--text); margin: 22px 0 0; font-size: 15px; }
+  footer { padding: 36px 0 60px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+  @media (max-width: 760px) {
+    .flow { grid-template-columns: 1fr; } .flow .arrow { transform: rotate(90deg); justify-self: center; }
+    nav .links { display: none; } td:first-child { white-space: normal; }
+  }
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="brand" href="#top">restic<b>-</b>directadmin<b>-</b>backup</a>
+  <div class="links"><a href="#features">Features</a><a href="#how">How it works</a><a href="#setup">Setup</a><a href="#restore">Restore</a><a href="https://github.com/breakerh/restic-directadmin-backup">GitHub</a></div>
+</div></nav>
+
+<header class="hero" id="top"><div class="wrap">
+  <div class="eyebrow">restic · DirectAdmin · Apache · nginx</div>
+  <h1>Per-site backups for your <span>web server</span>, set up in minutes.</h1>
+  <p class="lead">One restic repository per site or user, database dumps, a sane retention policy, an optional offsite copy to S3 and an interactive restore menu. DirectAdmin works out of the box; other servers are detected from their Apache or nginx configuration.</p>
+  <div class="btns">
+    <a class="btn primary" href="#setup">Get started</a>
+    <a class="btn" href="https://github.com/breakerh/restic-directadmin-backup">View on GitHub</a>
+  </div>
+  <div class="term copy">
+    <div class="bar"><i></i><i></i><i></i><span>root@server</span></div>
+<pre><span class="c"># install and run the wizard</span>
+git clone https://github.com/breakerh/restic-directadmin-backup.git
+cd restic-directadmin-backup
+sudo ./restic-setup.sh
+
+<span class="c"># later, when you need something back</span>
+<span class="g">restic-restore</span></pre>
+    <button type="button" data-copy="git clone https://github.com/breakerh/restic-directadmin-backup.git&#10;cd restic-directadmin-backup&#10;sudo ./restic-setup.sh">Copy</button>
+  </div>
+</div></header>
+
+<section id="features"><div class="wrap">
+  <h2>Everything a hosting server needs</h2>
+  <p class="sub">Built for servers with many small sites: isolated, restorable per site, and boring to operate.</p>
+  <div class="grid">
+    <div class="card"><span class="tag">isolation</span><h3>One repository per site</h3><p>A restore never touches anything else. Names come from DirectAdmin users, vhosts, folders or your own list.</p></div>
+    <div class="card"><span class="tag">databases</span><h3>Dumps per database</h3><p>One gzip file per database in its own repository. Admin account, root socket or per-database credentials.</p></div>
+    <div class="card"><span class="tag">retention</span><h3>7 · 4 · 6 · 1</h3><p>Daily, weekly, monthly and yearly snapshots by default. Adjustable in the setup, separately for S3.</p></div>
+    <div class="card"><span class="tag">excludes</span><h3>No cache, no noise</h3><p>WP Rocket, Elementor, LiteSpeed and other caches, backup plugins, logs and mail trash are skipped.</p></div>
+    <div class="card"><span class="tag">storage</span><h3>Disk, folder or S3</h3><p>A disk wizard that formats only empty disks after confirmation, plain folders (not advised) and any S3-compatible service.</p></div>
+    <div class="card"><span class="tag">restore</span><h3>A real restore menu</h3><p>Browse snapshots, restore files or folders, or import a dump straight into MariaDB/MySQL.</p></div>
+  </div>
+</div></section>
+
+<section id="how"><div class="wrap">
+  <h2>How it works</h2>
+  <p class="sub">A nightly cron job (02:30) does the rest.</p>
+  <div class="flow">
+    <div class="box"><h3>1 · Source</h3><ul><li>/home/&lt;user&gt; or vhost docroots</li><li>MariaDB / MySQL databases</li></ul></div>
+    <div class="arrow">→</div>
+    <div class="box hl"><h3>2 · Backup disk or folder</h3><ul><li>repo per site</li><li><code>_mysql</code> repo for dumps</li><li>forget &amp; prune per policy</li></ul></div>
+    <div class="arrow">→</div>
+    <div class="box"><h3>3 · S3 offsite (optional)</h3><ul><li><code>restic copy</code> after every run</li><li>AWS, Hetzner, Wasabi, B2, MinIO</li></ul></div>
+  </div>
+  <p class="note"><b>A disk on the same host is not an offsite backup.</b> Pick the S3 offsite copy in the setup, or copy the repositories elsewhere yourself.</p>
+</div></section>
+
+<section id="setup"><div class="wrap">
+  <h2>The setup wizard</h2>
+  <p class="sub">A menu-driven whiptail tool. Nothing is formatted, mounted or scheduled without asking. Safe to rerun.</p>
+  <div class="steps">
+    <div class="step"><div><h3>Choose where backups go</h3><p>Unused disks are scanned. Empty ones are formatted only after you type the device path; existing filesystems are used as is. No disk? Use a folder (not advised) or S3. After picking a disk you can add an offsite copy to S3.</p></div></div>
+    <div class="step"><div><h3>Choose what to back up</h3><p>DirectAdmin users, a scan of Apache/nginx vhosts (with a checklist), a base folder such as <code>/home/www</code>, or manual locations.</p></div></div>
+    <div class="step"><div><h3>Choose how to dump databases</h3><p>DirectAdmin admin, one admin account (or root over the unix socket), or credentials per database. Passwords never appear on a command line.</p></div></div>
+    <div class="step"><div><h3>Retention, password and cron</h3><p>Set retention, get a generated repository password, and install the nightly job.</p></div></div>
+  </div>
+  <p class="note"><b>Save <code>/root/restic/password</code> somewhere else too.</b> Without it no restore is possible.</p>
+</div></section>
+
+<section id="restore"><div class="wrap">
+  <h2>Restoring</h2>
+  <p class="sub">Run <code>restic-restore</code>, pick a repository and a snapshot, then a file, folder or database dump.</p>
+  <table>
+    <tr><th>Option</th><th>What happens</th></tr>
+    <tr><td>Original location</td><td>Restores in place, with an optional dry run first. Nothing is deleted.</td></tr>
+    <tr><td>Another target root</td><td>Restores below another folder (default <code>&lt;mountpoint&gt;/restore</code>), the original stays untouched.</td></tr>
+    <tr><td>Import database</td><td>Streams a <code>.sql.gz</code> dump into an existing MariaDB/MySQL database.</td></tr>
+    <tr><td>Local or S3</td><td>With an offsite copy you choose which source to restore from.</td></tr>
+  </table>
+</div></section>
+
+<footer><div class="wrap">
+  MIT licensed · <a href="https://github.com/breakerh/restic-directadmin-backup">github.com/breakerh/restic-directadmin-backup</a> · built on <a href="https://restic.net">restic</a>
+</div></footer>
+
+<script>
+  document.querySelectorAll('button[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = b.getAttribute('data-copy');
+      (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+        b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+      }).catch(function () { b.textContent = 'Press Ctrl+C'; });
+    });
+  });
+</script>
+</body>
+</html>

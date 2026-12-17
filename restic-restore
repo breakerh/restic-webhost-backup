@@ -6,6 +6,7 @@ set -Eeuo pipefail
 CONF_DIR=${RESTIC_CONF_DIR:-/root/restic}
 MNT=/backup
 DB_MODE=directadmin
+REQUIRE_MOUNT=1
 DB_DEFAULTS_FILE=$CONF_DIR/db.cnf
 [[ -r $CONF_DIR/config ]] && . "$CONF_DIR/config"   # written by restic-setup.sh
 REPO_BASE="$MNT/restic"
@@ -19,7 +20,7 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-if ! mountpoint -q "$MNT"; then
+if [[ $REQUIRE_MOUNT == 1 ]] && ! mountpoint -q "$MNT"; then
   echo "$MNT is not mounted!" >&2
   exit 1
 fi

@@ -12,6 +12,7 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 CONF_DIR=${RESTIC_CONF_DIR:-/root/restic}
 MNT=/backup
+REQUIRE_MOUNT=1                   # 0 = plain folder instead of a separate disk/mount (not advised)
 SITES_MODE=directadmin            # directadmin | basedir | list
 SITES_BASE=""                     # basedir mode: every subfolder of this path is a site
 SITES_FILE=$CONF_DIR/sites.conf   # list mode: lines "name|/path"
@@ -74,14 +75,16 @@ init_repos() {
   init_repo "$MNT/restic/_mysql" >/dev/null && echo "repo ready: $MNT/restic/_mysql"
 }
 
+check_mount() { [[ $REQUIRE_MOUNT != 1 && -d $MNT ]] || mountpoint -q "$MNT"; }
+
 case "${1:-}" in
   --list-sites) list_sites; exit $? ;;
-  --init) mountpoint -q "$MNT" || { echo "$MNT is not mounted" >&2; exit 1; }; init_repos; exit $? ;;
+  --init) check_mount || { echo "$MNT is not mounted" >&2; exit 1; }; init_repos; exit $? ;;
   "") ;;
   *) echo "usage: $0 [--list-sites|--init]" >&2; exit 2 ;;
 esac
 
-mountpoint -q "$MNT" || { echo "$(date) $MNT is not mounted!" >> "$LOG"; exit 1; }
+check_mount || { echo "$(date) $MNT is not mounted!" >> "$LOG"; exit 1; }
 exec >> "$LOG" 2>&1
 exec 9>"$LOCKFILE"
 flock -n 9 || { echo "$(date) previous run still active, exiting"; exit 1; }
@@ -158,6 +161,9 @@ while IFS=$'\t' read -r name path; do
   sites_found=$((sites_found + 1))
   if ! valid_name "$name" || [[ $name == _* ]]; then echo "invalid site name '$name', skipped"; FAIL=1; continue; fi
   if [[ ! -d $path ]]; then echo "site $name: $path does not exist, skipped"; FAIL=1; continue; fi
+  if [[ $MNT == "$path" || $MNT == "$path"/* || $path == "$MNT"/* ]]; then
+    echo "site $name: $path overlaps the backup location $MNT, skipped"; continue
+  fi
   repo="$MNT/restic/$name"
   init_repo "$repo" >/dev/null || { FAIL=1; continue; }
   exclude_opt=(); [[ -f $EXCLUDES ]] && exclude_opt=(--exclude-file "$EXCLUDES")

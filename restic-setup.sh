@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# restic-setup.sh - interactive restic backup setup for web servers (DirectAdmin, Apache, nginx, ...).
+# restic-setup.sh - interactive (whiptail) restic backup setup for web servers (DirectAdmin, Apache, nginx, ...).
 #
 # What it does:
-#   1. Scans for a usable backup disk and lets you choose (or tells you what to add first).
-#      Formats it only if empty and only after explicit confirmation; mounts it; adds it to /etc/fstab.
+#   1. Looks for a usable backup disk and lets you choose. Without a disk you can pick (or create) a
+#      folder instead - possible, but not advised. Formats only an empty disk, after explicit confirmation.
 #   2. Installs restic (distro package, or the official binary as fallback) plus jq and whiptail.
 #   3. Works out WHAT to back up:
 #        - DirectAdmin: every user in /home
@@ -16,24 +16,92 @@
 #      lives in, creates one restic repository per site (+ one for the dumps) and optionally the cron job.
 #
 # Usage:  ./restic-setup.sh [-m /backup]
-#   -m  mountpoint for the backup disk (default /backup)
+#   -m  default mountpoint / folder for the backups (default /backup)
 #
 # Run as root. Nothing is formatted, mounted or scheduled without asking. Safe to run again.
+# A log of what happened is written to /var/log/restic-setup.log.
 set -Eeuo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MNT="/backup"
 CONF_DIR="/root/restic"
+LOGF="/var/log/restic-setup.log"
+BT="restic backup setup"
+REQUIRE_MOUNT=1
+export DEBIAN_FRONTEND=noninteractive
 
-say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
-info() { printf '    %s\n' "$*"; }
-warn() { printf '\033[33mWARNING: %s\033[0m\n' "$*" >&2; }
-die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
+# =============================================================== logging + whiptail UI
+log()  { printf '%s\n' "$*" >> "$LOGF" 2>/dev/null || true; }
+say()  { log "==> $*"; }
+info() { log "    $*"; }
+warn() { log "WARNING: $*"; }
 
-ask_yes() { local a; read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy]([Ee][Ss])?$ ]]; }
-ask_yes_default() { local a; read -r -p "$1 [Y/n] " a; [[ ! "$a" =~ ^[Nn]([Oo])?$ ]]; }
+UH=24; UW=78
+ui_dims() {
+  local r c
+  read -r r c < <(stty size 2>/dev/null || echo "24 80")
+  UH=$((r - 3)); UW=$((c - 8))
+  ((UH > 30)) && UH=30
+  ((UW > 100)) && UW=100
+  ((UW < 60)) && UW=60
+  return 0
+}
+lines_of() { printf '%b\n' "$1" | fold -s -w $((UW - 6)) | wc -l | tr -d ' '; }
+
+ui_msg() { # title text
+  ui_dims
+  whiptail --backtitle "$BT" --title "$1" --msgbox "$2" $(($(lines_of "$2") + 6)) "$UW" 1>&2
+}
+ui_yesno() { # title text [defaultno]
+  ui_dims
+  whiptail --backtitle "$BT" --title "$1" ${3:+--defaultno} --yesno "$2" $(($(lines_of "$2") + 6)) "$UW" 1>&2
+}
+ui_input() { # title text [default] -> stdout
+  ui_dims
+  whiptail --backtitle "$BT" --title "$1" --inputbox "$2" $(($(lines_of "$2") + 7)) "$UW" "${3:-}" 3>&1 1>&2 2>&3
+}
+ui_pass() { # title text -> stdout
+  ui_dims
+  whiptail --backtitle "$BT" --title "$1" --passwordbox "$2" $(($(lines_of "$2") + 7)) "$UW" 3>&1 1>&2 2>&3
+}
+ui_menu() { # title text tag desc [tag desc ...] -> tag on stdout
+  local title="$1" text="$2"; shift 2
+  ui_dims
+  local n=$(($# / 2)) lh h
+  lh=$n; ((lh > UH - 10)) && lh=$((UH - 10)); ((lh < 3)) && lh=3
+  h=$(($(lines_of "$text") + lh + 7)); ((h > UH)) && h=$UH
+  whiptail --backtitle "$BT" --title "$title" --menu "$text" "$h" "$UW" "$lh" "$@" 3>&1 1>&2 2>&3
+}
+ui_text() { # title file
+  ui_dims
+  whiptail --backtitle "$BT" --title "$1" --scrolltext --textbox "$2" "$UH" "$UW" 1>&2
+}
+ui_info() { # text (non-blocking)
+  ui_dims
+  whiptail --backtitle "$BT" --title "Working" --infobox "$1" 7 "$UW" 1>&2 || true
+}
+
+die() {
+  log "ERROR: $*"
+  if command -v whiptail >/dev/null 2>&1 && [[ -t 1 ]]; then ui_msg "Error" "$*" || true
+  else printf 'ERROR: %s\n' "$*" >&2; fi
+  exit 1
+}
+
 trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
 sanitize() { local s="$1"; s="${s//[^A-Za-z0-9._-]/_}"; printf '%s' "$s"; }
+
+run_step() { # description cmd...   runs with output in the log; shows the tail on failure
+  local desc="$1"; shift
+  ui_info "$desc ..."
+  log "--- $desc: $*"
+  if "$@" >>"$LOGF" 2>&1; then return 0; fi
+  local t; t="$(mktemp /tmp/restic-setup-err.XXXXXX)"
+  tail -30 "$LOGF" > "$t"
+  ui_text "FAILED: $desc" "$t"
+  rm -f "$t"
+  return 1
+}
 
 # =============================================================== disk scan
 CAND_DEV=(); CAND_KIND=(); CAND_DESC=(); SKIPPED=()
@@ -43,12 +111,12 @@ classify() { # dev size model fstype note
   case "$fstype" in
     "")
       CAND_DEV+=("$dev"); CAND_KIND+=("empty")
-      CAND_DESC+=("$dev  $size  $model  [$note]  EMPTY - no filesystem, would need formatting") ;;
+      CAND_DESC+=("$dev $size $model - EMPTY, needs formatting ($note)") ;;
     ext2|ext3|ext4|xfs)
       CAND_DEV+=("$dev"); CAND_KIND+=("fs")
-      CAND_DESC+=("$dev  $size  $model  [$note]  has $fstype filesystem (can be used as is)") ;;
+      CAND_DESC+=("$dev $size $model - has $fstype ($note)") ;;
     *)
-      SKIPPED+=("$dev ($size $model, $note): contains '$fstype' - not offered") ;;
+      SKIPPED+=("$dev ($size $model, $note): contains '$fstype'") ;;
   esac
 }
 
@@ -62,7 +130,7 @@ scan_devices() {
 
     # anything mounted (or swap) anywhere in this disk's tree -> in use
     if lsblk -nro MOUNTPOINT "$disk" | grep -q .; then
-      SKIPPED+=("$disk ($size $model): in use, has a mounted filesystem or swap")
+      SKIPPED+=("$disk ($size $model): in use")
       continue
     fi
 
@@ -77,81 +145,76 @@ scan_devices() {
       done <<<"$children"
     fi
   done < <(lsblk -dnpro NAME,TYPE | awk '$2=="disk"{print $1}')
+  return 0
 }
 
-use_existing_path() {
-  local p
-  read -r -p "Path of the existing backup location: " p
+# A folder instead of a disk. Returns 1 to go back to the menu.
+choose_folder() {
+  local p free same text
+  p="$(ui_input "Backup folder" "Enter the folder for the backups (it is created if needed).\n\nNOT ADVISED: a folder on the same disk is lost together with your data when the disk fails or the server is lost. It only protects against deleted or corrupted files." "$MNT")" || return 1
   p="${p%/}"
-  [[ -d "$p" ]] || { warn "$p is not a directory."; return 1; }
-  if ! mountpoint -q "$p"; then
-    warn "$p is not a mountpoint; backups would land on the same disk as the data."
-    ask_yes "Use it anyway?" || return 1
+  [[ "$p" == /* && "$p" != "" ]] || { ui_msg "Invalid path" "Please enter an absolute path such as /backup."; return 1; }
+  [[ -e "$p" && ! -d "$p" ]] && { ui_msg "Invalid path" "$p exists but is not a directory."; return 1; }
+  if [[ ! -d "$p" ]]; then
+    ui_yesno "Create folder?" "$p does not exist.\n\nCreate it?" || return 1
+    mkdir -p "$p"
   fi
-  MNT="$p"; USE_EXISTING=1
+  chmod 700 "$p" 2>/dev/null || true
+
+  if mountpoint -q "$p"; then
+    MNT="$p"; REQUIRE_MOUNT=1; USE_EXISTING=1
+    return 0
+  fi
+
+  free="$(df -h --output=avail "$p" | tail -1 | tr -d ' ')"
+  same=0; [[ "$(stat -c %d "$p")" == "$(stat -c %d /)" ]] && same=1
+  if ((same)); then
+    text="$p is NOT a separate disk or mount: it lives on the same disk as the system."
+  else
+    text="$p is on a separate filesystem but is not a mountpoint of its own, so it cannot be checked at backup time."
+  fi
+  ui_yesno "Not advised" "$text\n\nIf this disk or server is lost, the backups are lost with it. Use an attached disk, or copy the repositories elsewhere afterwards (restic copy / rsync).\n\nFree space: $free\n\nUse this folder anyway?" no || return 1
+  MNT="$p"; REQUIRE_MOUNT=0; USE_EXISTING=1
   return 0
 }
 
 choose_target() {
-  local i choice
+  local choice prompt i
+  local -a items
   while true; do
     scan_devices
-    echo
-    say "Available block devices"
-    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL
-    echo
+    items=()
+    for i in "${!CAND_DEV[@]}"; do items+=("d$i" "${CAND_DESC[$i]}"); done
+    items+=("folder" "Use a folder on this server (NOT advised)" "rescan" "Scan again")
     if ((${#CAND_DEV[@]} == 0)); then
-      warn "No unused disk or partition found."
-      for i in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do info "skipped: $i"; done
-      cat <<EOF
-
-    Attach a new disk to this server first (for example via your hypervisor),
-    then press Enter to scan again. A new disk usually shows up as /dev/sdb or
-    /dev/vdb. If it does not appear, try:
-        echo '- - -' | tee /sys/class/scsi_host/host*/scan
-    Alternatively enter the path of a directory that is already mounted on
-    separate storage (NFS, another mount, ...).
-
-EOF
-      read -r -p "[Enter] = rescan, [p] = use an existing path, [q] = quit: " choice
+      prompt="No unused disk or partition was found.\n\nRecommended: attach a new disk to this server (for example in your hypervisor) and choose 'Scan again'. It usually shows up as /dev/sdb or /dev/vdb; if not, try: echo '- - -' | tee /sys/class/scsi_host/host*/scan\n\nOr use a folder - possible, but not advised."
     else
-      say "Choose the backup target"
-      for i in "${!CAND_DEV[@]}"; do printf '  %d) %s\n' "$((i+1))" "${CAND_DESC[$i]}"; done
-      for i in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do info "skipped: $i"; done
-      echo "  r) rescan   p) use an existing, already mounted path   q) quit"
-      read -r -p "Choice: " choice
+      prompt="Where should the backups go? A separate disk is strongly recommended."
     fi
+    for i in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do prompt+="\n  skipped: $i"; done
 
+    if ! choice="$(ui_menu "Backup target" "$prompt" "${items[@]}")"; then
+      ui_yesno "Quit" "Quit the setup?" && exit 0
+      continue
+    fi
     case "$choice" in
-      q|Q) exit 0 ;;
-      p|P) use_existing_path && return 0 ;;
-      r|R|"") continue ;;
-      *[!0-9]*) warn "Invalid choice." ;;
-      *)
-        if ((choice >= 1 && choice <= ${#CAND_DEV[@]})); then
-          TARGET_DEV="${CAND_DEV[$((choice-1))]}"
-          TARGET_KIND="${CAND_KIND[$((choice-1))]}"
-          return 0
-        fi
-        warn "Invalid choice." ;;
+      rescan) continue ;;
+      folder) choose_folder && return 0 ;;
+      d*) TARGET_DEV="${CAND_DEV[${choice#d}]}"; TARGET_KIND="${CAND_KIND[${choice#d}]}"; return 0 ;;
     esac
   done
 }
 
 format_device() {
   local dev="$1" typed
-  echo
-  lsblk -o NAME,SIZE,TYPE,FSTYPE,MODEL "$dev"
-  warn "$dev will be formatted as ext4. ALL DATA ON IT WILL BE LOST."
-  read -r -p "Type the device path ($dev) to confirm: " typed
+  typed="$(ui_input "Format $dev?" "$dev is EMPTY and will be formatted as ext4.\n\nALL DATA ON IT WILL BE LOST.\n\nType the device path ($dev) to confirm:" "")" || die "Cancelled; nothing was changed."
   [[ "$typed" == "$dev" ]] || die "Confirmation did not match; nothing was changed."
-  wipefs -a "$dev" >/dev/null
-  mkfs.ext4 -q -L restic-backup "$dev"
+  run_step "Formatting $dev as ext4" bash -c "wipefs -a '$dev' && mkfs.ext4 -q -L restic-backup '$dev'" || die "Formatting failed."
   if command -v udevadm >/dev/null; then udevadm settle || true; fi
 }
 
 inspect_existing_fs() {
-  local dev="$1" tmp content used choice line
+  local dev="$1" tmp content used choice
   tmp="$(mktemp -d /tmp/restic-probe.XXXXXX)"
   if mount -o ro "$dev" "$tmp" 2>/dev/null; then
     content="$(ls -A "$tmp" | grep -v '^lost+found$' | head -10 || true)"
@@ -163,18 +226,16 @@ inspect_existing_fs() {
   rmdir "$tmp"
 
   if [[ -z "$content" ]]; then
-    info "$dev has a filesystem and looks empty ($used used). It will be used as is."
+    info "$dev has a filesystem and looks empty ($used used). Using it as is."
     return 0
   fi
-  warn "$dev already contains data ($used used):"
-  while read -r line; do printf '      %s\n' "$line"; done <<<"$content"
-  echo "  u) use it as is (existing data is kept; restic only adds its own folders)"
-  echo "  f) FORMAT it (destroys the data)"
-  echo "  q) quit"
-  read -r -p "Choice: " choice
+  choice="$(ui_menu "$dev already contains data" "$used used. Contents:\n$(printf '%s\n' "$content" | sed 's/^/  /')" \
+    use "Use it as is (existing data is kept; restic only adds its own folders)" \
+    format "FORMAT it (destroys the data)" \
+    quit "Quit")" || exit 0
   case "$choice" in
-    u|U) return 0 ;;
-    f|F) format_device "$dev" ;;
+    use) return 0 ;;
+    format) format_device "$dev" ;;
     *) exit 0 ;;
   esac
 }
@@ -188,8 +249,7 @@ mount_target() {
   if mountpoint -q "$MNT"; then
     src="$(findmnt -no SOURCE "$MNT")"
     cur_uuid="$(blkid -s UUID -o value "$src" 2>/dev/null || true)"
-    [[ "$cur_uuid" == "$uuid" ]] || die "$MNT is already a mountpoint of something else ($src)."
-    info "$MNT is already mounted from $dev."
+    [[ "$cur_uuid" == "$uuid" ]] || die "$MNT is already a mountpoint of something else ($src). Choose another mountpoint with -m."
   else
     [[ -z "$(ls -A "$MNT")" ]] || die "$MNT is not empty; choose another mountpoint with -m."
     if ! grep -q "UUID=$uuid" /etc/fstab; then
@@ -197,8 +257,6 @@ mount_target() {
       printf 'UUID=%s %s auto defaults,nofail 0 2\n' "$uuid" "$MNT" >> /etc/fstab
       info "Added to /etc/fstab (UUID=$uuid -> $MNT, nofail)."
       if command -v systemctl >/dev/null; then systemctl daemon-reload || true; fi
-    else
-      info "UUID already present in /etc/fstab."
     fi
     mount "$MNT" || mount "$dev" "$MNT" || die "Mounting $dev on $MNT failed."
   fi
@@ -215,25 +273,28 @@ mount_target() {
 setup_disk() {
   TARGET_DEV=""; TARGET_KIND=""; USE_EXISTING=0
   if [[ -r "$CONF_DIR/config" ]]; then
-    local old
+    local old oldreq
     old="$(. "$CONF_DIR/config"; printf '%s' "${MNT:-}")"
-    if [[ -n "$old" ]] && mountpoint -q "$old"; then
-      info "Existing configuration found: backup disk mounted at $old."
-      if ask_yes_default "Keep using it?"; then MNT="$old"; USE_EXISTING=1; return 0; fi
+    oldreq="$(. "$CONF_DIR/config"; printf '%s' "${REQUIRE_MOUNT:-1}")"
+    if [[ -n "$old" && -d "$old" ]] && { [[ "$oldreq" == 0 ]] || mountpoint -q "$old"; }; then
+      if ui_yesno "Existing configuration" "A backup location is already configured:\n\n  $old\n\nKeep using it?"; then
+        MNT="$old"; REQUIRE_MOUNT="$oldreq"; USE_EXISTING=1; return 0
+      fi
     fi
   fi
 
   say "Looking for a backup disk"
   choose_target
   if ((USE_EXISTING)); then
-    info "Using existing path $MNT (not touching fstab or formatting)."
+    info "Using existing path $MNT (REQUIRE_MOUNT=$REQUIRE_MOUNT)."
   else
     case "$TARGET_KIND" in
       empty) format_device "$TARGET_DEV" ;;
       fs)    inspect_existing_fs "$TARGET_DEV" ;;
     esac
-    say "Mounting $TARGET_DEV on $MNT"
+    ui_info "Mounting $TARGET_DEV on $MNT ..."
     mount_target "$TARGET_DEV"
+    REQUIRE_MOUNT=1
   fi
   mkdir -p "$MNT/restic" "$MNT/mysql-dumps"
   chmod 700 "$MNT" "$MNT/restic" "$MNT/mysql-dumps"
@@ -267,27 +328,35 @@ install_packages() {
   say "Checking packages"
   local need=()
   command -v jq >/dev/null || need+=(jq)
-  command -v whiptail >/dev/null || need+=("$([[ "$PM" == dnf ]] && echo newt || echo whiptail)")
   command -v openssl >/dev/null || need+=(openssl)
   command -v restic >/dev/null || need+=(restic)
 
   if ((${#need[@]})); then
     info "Installing: ${need[*]}"
     case "$PM" in
-      apt) apt-get update -qq || true; apt-get install -y "${need[@]}" || true ;;
-      dnf) rpm -q epel-release >/dev/null 2>&1 || dnf install -y epel-release || true
-           dnf install -y "${need[@]}" || true ;;
+      apt) run_step "Installing ${need[*]}" bash -c "apt-get update -qq; apt-get install -y ${need[*]}" || true ;;
+      dnf) run_step "Installing ${need[*]}" bash -c "rpm -q epel-release >/dev/null 2>&1 || dnf install -y epel-release; dnf install -y ${need[*]}" || true ;;
       *)   warn "Unknown package manager." ;;
     esac
   fi
   if ! command -v restic >/dev/null; then
-    warn "restic is not available as a package here; installing the official binary instead."
-    install_restic_binary
+    run_step "Downloading the official restic binary" install_restic_binary || die "restic could not be installed."
   fi
-  for c in jq whiptail openssl; do
+  local c
+  for c in jq openssl; do
     command -v "$c" >/dev/null || die "$c is missing and could not be installed; install it manually."
   done
   info "restic $(restic version | awk '{print $2}')"
+}
+
+ensure_whiptail() {
+  command -v whiptail >/dev/null && return 0
+  echo "Installing whiptail (needed for the menus) ..."
+  case "$PM" in
+    apt) apt-get update -qq >/dev/null 2>&1 || true; apt-get install -y whiptail >/dev/null 2>&1 || true ;;
+    dnf) dnf install -y newt >/dev/null 2>&1 || true ;;
+  esac
+  command -v whiptail >/dev/null || die "whiptail is missing and could not be installed (apt install whiptail / dnf install newt)."
 }
 
 # =============================================================== sites
@@ -387,11 +456,11 @@ edit_file() {
 }
 
 sites_from_scan() {
-  local tmp
+  local tmp c
   tmp="$(mktemp /tmp/restic-sites.XXXXXX)"
   discover_vhosts | sort -u | build_site_list > "$tmp"
   if ! grep -qv '^#' "$tmp"; then
-    warn "No Apache or nginx virtual hosts with a document root were found."
+    ui_msg "Nothing found" "No Apache or nginx virtual hosts with a document root were found."
     rm -f "$tmp"; return 1
   fi
   {
@@ -400,74 +469,78 @@ sites_from_scan() {
     cat "$tmp"
   } > "$CONF_DIR/sites.conf"
   rm -f "$tmp"; chmod 600 "$CONF_DIR/sites.conf"
-  echo; say "Sites found in the web server configuration"
-  grep -v '^# name' "$CONF_DIR/sites.conf" | sed 's/^/    /'
-  echo
+
   while true; do
-    read -r -p "[a] accept  [e] edit the list  [b] use a base folder instead  [m] enter manually: " c
+    ui_text "Sites found in the web server configuration (name|path)" "$CONF_DIR/sites.conf"
+    c="$(ui_menu "Sites" "Use this list?" \
+      accept "Yes, back up these sites" \
+      edit "Edit the list first" \
+      base "Use a base folder instead" \
+      manual "Enter the locations manually")" || return 1
     case "$c" in
-      a|A|"") SITES_MODE=list; return 0 ;;
-      e|E) edit_file "$CONF_DIR/sites.conf"; grep -qv '^[[:space:]]*#\|^[[:space:]]*$' "$CONF_DIR/sites.conf" && { SITES_MODE=list; return 0; }
-           warn "The list is empty." ;;
-      b|B) return 1 ;;
-      m|M) SITES_MODE=manual; return 0 ;;
+      accept) SITES_MODE=list; return 0 ;;
+      edit) edit_file "$CONF_DIR/sites.conf"
+            if grep -qv '^[[:space:]]*#\|^[[:space:]]*$' "$CONF_DIR/sites.conf"; then SITES_MODE=list; return 0; fi
+            ui_msg "Empty list" "The list is empty." ;;
+      base) return 1 ;;
+      manual) sites_manual || true; return 0 ;;
     esac
   done
 }
 
 sites_from_base() {
-  local p d
+  local p d list n
   while true; do
-    read -r -p "Base folder that contains the sites (e.g. /home/www): " p
+    p="$(ui_input "Base folder" "Folder that contains the sites (for example /home/www).\nEvery subfolder becomes its own repository." "/home/www")" || return 1
     p="${p%/}"
-    [[ -d "$p" ]] || { warn "$p is not a directory."; continue; }
-    echo "Every subfolder becomes its own repository:"
-    for d in "$p"/*/; do [[ -d "$d" ]] && printf '    %s\n' "$(basename "$d")"; done
-    if ask_yes_default "Use $p as base folder? (new subfolders are picked up automatically)"; then
+    [[ -d "$p" ]] || { ui_msg "Not found" "$p is not a directory."; continue; }
+    list=""; n=0
+    for d in "$p"/*/; do
+      [[ -d "$d" ]] || continue
+      n=$((n+1)); ((n <= 15)) && list+="  $(basename "$d")\n"
+    done
+    ((n == 0)) && { ui_msg "Empty" "$p has no subfolders."; continue; }
+    ((n > 15)) && list+="  ... and $((n-15)) more\n"
+    if ui_yesno "Use $p?" "These subfolders will be backed up as separate sites:\n\n${list}\nNew subfolders are picked up automatically. Use $p?"; then
       SITES_MODE=basedir; SITES_BASE="$p"; return 0
     fi
   done
 }
 
 sites_manual() {
-  local p name
-  {
-    echo "# name|path  - one restic repository per line. Lines starting with # are ignored."
-  } > "$CONF_DIR/sites.conf"
-  say "Enter the locations to back up (empty path = done)"
-  while true; do
-    read -r -p "Path: " p
-    p="${p%/}"; [[ -z "$p" ]] && break
-    [[ -d "$p" ]] || { warn "$p is not a directory."; continue; }
-    read -r -p "Name for this repository [$(sanitize "$(basename "$p")")]: " name
-    name="${name:-$(sanitize "$(basename "$p")")}"
-    printf '%s|%s\n' "$(sanitize "$name")" "$p" >> "$CONF_DIR/sites.conf"
-  done
+  local p name def
+  echo "# name|path  - one restic repository per line. Lines starting with # are ignored." > "$CONF_DIR/sites.conf"
   chmod 600 "$CONF_DIR/sites.conf"
-  grep -qv '^#' "$CONF_DIR/sites.conf" || die "No locations entered."
+  while true; do
+    p="$(ui_input "Add a location" "Absolute path to back up (leave empty or Cancel when done):" "")" || break
+    p="${p%/}"; [[ -z "$p" ]] && break
+    [[ -d "$p" ]] || { ui_msg "Not found" "$p is not a directory."; continue; }
+    def="$(sanitize "$(basename "$p")")"
+    name="$(ui_input "Repository name" "Name for $p (letters, digits . _ -):" "$def")" || continue
+    printf '%s|%s\n' "$(sanitize "${name:-$def}")" "$p" >> "$CONF_DIR/sites.conf"
+  done
+  if ! grep -qv '^#' "$CONF_DIR/sites.conf"; then ui_msg "Nothing entered" "No locations were entered."; return 1; fi
   SITES_MODE=list
 }
 
 configure_sites() {
   SITES_MODE=""; SITES_BASE=""
-  say "What should be backed up?"
-  if ((DA)); then
-    info "DirectAdmin detected: one repository per user in /home."
-    if ask_yes_default "Use the DirectAdmin defaults?"; then SITES_MODE=directadmin; return 0; fi
-  fi
-  echo "  1) scan the Apache / nginx configuration for sites"
-  echo "  2) give a base folder (every subfolder is a site, e.g. /home/www)"
-  echo "  3) enter the locations manually"
   local c
+  if ((DA)); then
+    if ui_yesno "DirectAdmin detected" "DirectAdmin was found. Back up every user in /home as its own repository?"; then
+      SITES_MODE=directadmin; return 0
+    fi
+  fi
   while [[ -z "$SITES_MODE" ]]; do
-    read -r -p "Choice [1]: " c
-    case "${c:-1}" in
-      1) sites_from_scan || { info "Falling back to a base folder."; sites_from_base; } ;;
-      2) sites_from_base ;;
-      3) sites_manual ;;
-      *) warn "Invalid choice." ;;
+    c="$(ui_menu "What should be backed up?" "How do you want to find the sites?" \
+      scan "Scan the Apache / nginx configuration for sites" \
+      base "Give a base folder (every subfolder is a site, e.g. /home/www)" \
+      manual "Enter the locations manually")" || { ui_yesno "Quit" "Quit the setup?" && exit 0; continue; }
+    case "$c" in
+      scan) sites_from_scan || { ui_msg "Base folder" "Choose a base folder instead."; sites_from_base || true; } ;;
+      base) sites_from_base || true ;;
+      manual) sites_manual || true ;;
     esac
-    [[ "$SITES_MODE" == manual ]] && { SITES_MODE=""; sites_manual; }
   done
 }
 
@@ -485,62 +558,56 @@ db_ok() { # option-file-or-empty  -> can we log in?
 }
 
 db_admin() {
+  local host user pass tmp n
   if db_ok ""; then
-    info "Local root login over the unix socket works (no password needed)."
-    if ask_yes_default "Use it for the dumps?"; then DB_MODE=socket; return 0; fi
+    if ui_yesno "Local root login" "Logging in as root over the local unix socket works (no password needed).\n\nUse it for the database dumps?"; then
+      DB_MODE=socket; return 0
+    fi
   fi
-  local host user pass tmp
   while true; do
-    read -r -p "Database host [localhost]: " host; host="${host:-localhost}"
-    read -r -p "Admin user (must see ALL databases, e.g. root): " user
-    read -r -s -p "Password: " pass; echo
-    tmp="$(mktemp "$CONF_DIR/.probe.XXXXXX")"; write_cnf "$tmp" "$user" "$pass" "$host"
+    host="$(ui_input "Database admin" "Database host:" "localhost")" || return 1
+    user="$(ui_input "Database admin" "Admin user (must be able to see ALL databases, e.g. root):" "root")" || return 1
+    pass="$(ui_pass "Database admin" "Password for $user:")" || return 1
+    tmp="$(mktemp "$CONF_DIR/.probe.XXXXXX")"; write_cnf "$tmp" "$user" "$pass" "${host:-localhost}"
     if db_ok "$tmp"; then
       mv "$tmp" "$CONF_DIR/db.cnf"; chmod 600 "$CONF_DIR/db.cnf"
-      info "Login works; credentials stored in $CONF_DIR/db.cnf (0600)."
-      info "Databases visible: $("$DBC" --defaults-extra-file="$CONF_DIR/db.cnf" -N -e 'SHOW DATABASES' | wc -l)"
+      n="$("$DBC" --defaults-extra-file="$CONF_DIR/db.cnf" -N -e 'SHOW DATABASES' | wc -l)"
+      ui_msg "Login works" "Credentials stored in $CONF_DIR/db.cnf (only root can read it).\n\nDatabases visible to this account: $n"
       DB_MODE=admin; return 0
     fi
     rm -f "$tmp"
-    warn "Login failed."
-    ask_yes "Try again?" || { DB_MODE=none; return 1; }
+    ui_yesno "Login failed" "The login did not work. Try again?" || return 1
   done
 }
 
 db_peruser() {
-  warn "Per-database credentials are NOT advised: passwords are stored in plain text in"
-  warn "$CONF_DIR/db-users.conf (root-only), new databases are not picked up automatically,"
-  warn "and users without the EVENT/SHOW VIEW/TRIGGER privileges give incomplete dumps."
-  ask_yes "Continue?" || return 1
-  local db user pass host tmp
-  : > "$CONF_DIR/db-users.conf"; chmod 600 "$CONF_DIR/db-users.conf"
-  echo "# database|user|host|password" >> "$CONF_DIR/db-users.conf"
+  local db user pass host tmp added=0
+  ui_yesno "Not advised" "Per-database credentials are NOT advised:\n\n- passwords are stored in plain text in $CONF_DIR/db-users.conf (root-only)\n- new databases are not picked up automatically\n- users without EVENT / TRIGGER / SHOW VIEW privileges give incomplete dumps\n\nContinue anyway?" no || return 1
+  echo "# database|user|host|password" > "$CONF_DIR/db-users.conf"; chmod 600 "$CONF_DIR/db-users.conf"
   while true; do
-    read -r -p "Database name (empty = done): " db
+    db="$(ui_input "Add a database" "Database name (leave empty or Cancel when done):" "")" || break
     [[ -z "$db" ]] && break
-    read -r -p "User: " user
-    read -r -p "Host [localhost]: " host; host="${host:-localhost}"
-    read -r -s -p "Password: " pass; echo
-    tmp="$(mktemp "$CONF_DIR/.probe.XXXXXX")"; write_cnf "$tmp" "$user" "$pass" "$host"
+    user="$(ui_input "Add a database" "User for $db:" "")" || continue
+    host="$(ui_input "Add a database" "Host for $db:" "localhost")" || continue
+    pass="$(ui_pass "Add a database" "Password for $user:")" || continue
+    tmp="$(mktemp "$CONF_DIR/.probe.XXXXXX")"; write_cnf "$tmp" "$user" "$pass" "${host:-localhost}"
     if "$DBC" --defaults-extra-file="$tmp" -N -e "USE \`${db//\`/}\`" >/dev/null 2>&1; then
-      printf '%s|%s|%s|%s\n' "$db" "$user" "$host" "$pass" >> "$CONF_DIR/db-users.conf"
-      info "ok: $db"
+      printf '%s|%s|%s|%s\n' "$db" "$user" "${host:-localhost}" "$pass" >> "$CONF_DIR/db-users.conf"
+      added=$((added+1))
     else
-      warn "Could not open $db with that user; not added."
+      ui_msg "Failed" "Could not open $db with that user; it was not added."
     fi
     rm -f "$tmp"
   done
-  grep -qv '^#' "$CONF_DIR/db-users.conf" || { warn "No databases added."; return 1; }
+  ((added > 0)) || { ui_msg "Nothing added" "No databases were added."; return 1; }
   DB_MODE=peruser
 }
 
 configure_db() {
   DB_MODE=none
-  say "Databases"
   DBC="$(command -v mariadb || command -v mysql || true)"
   if [[ -z "$DBC" ]] || { ! command -v mariadb-dump >/dev/null && ! command -v mysqldump >/dev/null; }; then
-    warn "No MariaDB/MySQL client tools (mysql + mysqldump) found; database dumps will be skipped."
-    warn "Install the client package (mariadb-client / mysql-client) and run this setup again."
+    ui_msg "No database tools" "No MariaDB/MySQL client tools (mysql + mysqldump) were found, so database dumps will be skipped.\n\nInstall the client package (mariadb-client / mysql-client) and run this setup again to enable them."
     return 0
   fi
   if ((DA)); then
@@ -550,23 +617,21 @@ configure_db() {
     tmp="$(mktemp "$CONF_DIR/.probe.XXXXXX")"; write_cnf "$tmp" "$u" "$p" localhost
     if db_ok "$tmp"; then
       rm -f "$tmp"
-      info "DirectAdmin admin login ($u) works."
-      if ask_yes_default "Use it for the database dumps?"; then DB_MODE=directadmin; return 0; fi
+      if ui_yesno "DirectAdmin database login" "The DirectAdmin admin login ($u) works.\n\nUse it for the database dumps?"; then DB_MODE=directadmin; return 0; fi
     else
-      rm -f "$tmp"; warn "The DirectAdmin admin login from mysql.conf does not work."
+      rm -f "$tmp"; ui_msg "DirectAdmin" "The DirectAdmin admin login from mysql.conf does not work."
     fi
   fi
-  echo "  1) one admin account that can see every database (recommended)"
-  echo "  2) separate credentials per database (not advised)"
-  echo "  3) no database dumps"
   local c
   while true; do
-    read -r -p "Choice [1]: " c
-    case "${c:-1}" in
-      1) db_admin && return 0 ;;
-      2) db_peruser && return 0 ;;
-      3) DB_MODE=none; return 0 ;;
-      *) warn "Invalid choice." ;;
+    c="$(ui_menu "Databases" "How should the databases be dumped?" \
+      admin "One admin account that can see every database (recommended)" \
+      peruser "Separate credentials per database (NOT advised)" \
+      none "No database dumps")" || { ui_yesno "Quit" "Quit the setup?" && exit 0; continue; }
+    case "$c" in
+      admin) db_admin && return 0 ;;
+      peruser) db_peruser && return 0 ;;
+      none) DB_MODE=none; return 0 ;;
     esac
   done
 }
@@ -574,14 +639,18 @@ configure_db() {
 # =============================================================== config + install
 configure_retention() {
   K_D=7; K_W=4; K_M=6; K_Y=1
-  say "Retention (how many snapshots to keep per repository)"
-  info "Default: $K_D daily, $K_W weekly, $K_M monthly, $K_Y yearly"
-  if ask_yes "Change it?"; then
-    read -r -p "Daily   [$K_D]: " a; K_D="${a:-$K_D}"
-    read -r -p "Weekly  [$K_W]: " a; K_W="${a:-$K_W}"
-    read -r -p "Monthly [$K_M]: " a; K_M="${a:-$K_M}"
-    read -r -p "Yearly  [$K_Y]: " a; K_Y="${a:-$K_Y}"
-    for v in "$K_D" "$K_W" "$K_M" "$K_Y"; do [[ "$v" =~ ^[0-9]+$ ]] || die "Retention values must be numbers."; done
+  if ui_yesno "Retention" "How many snapshots are kept per repository?\n\nDefault: $K_D daily, $K_W weekly, $K_M monthly, $K_Y yearly.\n\nChange this?" no; then
+    local v
+    while true; do
+      K_D="$(ui_input "Retention" "Daily snapshots to keep:" "$K_D")" || break
+      K_W="$(ui_input "Retention" "Weekly snapshots to keep:" "$K_W")" || break
+      K_M="$(ui_input "Retention" "Monthly snapshots to keep:" "$K_M")" || break
+      K_Y="$(ui_input "Retention" "Yearly snapshots to keep:" "$K_Y")" || break
+      for v in "$K_D" "$K_W" "$K_M" "$K_Y"; do
+        [[ "$v" =~ ^[0-9]+$ ]] || { ui_msg "Invalid" "Retention values must be numbers."; continue 2; }
+      done
+      break
+    done
   fi
 }
 
@@ -589,6 +658,7 @@ write_config() {
   {
     echo "# Written by restic-setup.sh - read by restic-backup.sh and restic-restore"
     printf 'MNT=%q\n' "$MNT"
+    printf 'REQUIRE_MOUNT=%q\n' "$REQUIRE_MOUNT"
     printf 'SITES_MODE=%q\n' "$SITES_MODE"
     printf 'SITES_BASE=%q\n' "$SITES_BASE"
     printf 'DB_MODE=%q\n' "$DB_MODE"
@@ -603,14 +673,17 @@ install_file() { # src dst mode
 }
 
 main() {
+  local opt
   while getopts "m:h" opt; do
     case "$opt" in
       m) MNT="${OPTARG%/}" ;;
-      *) sed -n '2,24p' "${BASH_SOURCE[0]}"; exit 0 ;;
+      *) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
   done
-  [[ $EUID -eq 0 ]] || die "Run this script as root."
-  command -v lsblk >/dev/null || die "lsblk not found (util-linux required)."
+  [[ $EUID -eq 0 ]] || { echo "ERROR: run this script as root." >&2; exit 1; }
+  command -v lsblk >/dev/null || { echo "ERROR: lsblk not found (util-linux required)." >&2; exit 1; }
+  : >> "$LOGF" 2>/dev/null || true
+  log "===== restic-setup $(date) ====="
 
   PM=""
   if [[ -r /etc/os-release ]]; then
@@ -624,10 +697,11 @@ main() {
   DA=0
   [[ -r /usr/local/directadmin/conf/mysql.conf ]] && DA=1
 
-  say "Environment"
-  info "OS: ${PRETTY_NAME:-unknown}   package manager: ${PM:-unknown}   DirectAdmin: $([[ $DA == 1 ]] && echo yes || echo no)"
-
+  ensure_whiptail
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+
+  ui_msg "Welcome" "This setup prepares restic backups:\n\n  - a backup disk or folder\n  - one repository per site / user\n  - database dumps\n  - nightly schedule and a restore menu\n\nOS: ${PRETTY_NAME:-unknown}   DirectAdmin: $([[ $DA == 1 ]] && echo yes || echo no)\n\nNothing is formatted, mounted or scheduled without asking." || exit 0
+
   setup_disk
   install_packages
   configure_sites
@@ -636,15 +710,12 @@ main() {
   write_config
 
   say "Repository password"
+  local pw_new=0
   if [[ ! -f "$CONF_DIR/password" ]]; then
-    openssl rand -base64 32 > "$CONF_DIR/password"; chmod 600 "$CONF_DIR/password"
-    warn "New repository password created in $CONF_DIR/password."
-    warn "SAVE IT ELSEWHERE TOO (password manager). Without it a restore is impossible."
-  else
-    info "Keeping existing $CONF_DIR/password."
+    openssl rand -base64 32 > "$CONF_DIR/password"; chmod 600 "$CONF_DIR/password"; pw_new=1
   fi
 
-  say "Installing scripts"
+  ui_info "Installing scripts ..."
   install_file restic-backup.sh /usr/local/sbin/restic-backup.sh 700
   install_file restic-restore   /usr/local/sbin/restic-restore   700
   if [[ -f "$CONF_DIR/excludes.txt" ]] && ! cmp -s "$SRC_DIR/restic-excludes.txt" "$CONF_DIR/excludes.txt"; then
@@ -654,33 +725,41 @@ main() {
     install_file restic-excludes.txt "$CONF_DIR/excludes.txt" 600
   fi
 
-  say "Creating repositories"
-  /usr/local/sbin/restic-backup.sh --init | sed 's/^/    /'
+  run_step "Creating the restic repositories" /usr/local/sbin/restic-backup.sh --init || die "Creating the repositories failed (see $LOGF)."
 
-  say "Nightly schedule"
+  local cron_state="not installed"
   if [[ -f /etc/cron.d/restic-backup ]]; then
-    info "/etc/cron.d/restic-backup already exists; left untouched."
-  elif ask_yes "Install the nightly cron job at 02:30?"; then
+    cron_state="already present (left untouched)"
+  elif ui_yesno "Nightly schedule" "Run the backup every night at 02:30?\n\n(/etc/cron.d/restic-backup)"; then
     echo '30 2 * * * root /usr/local/sbin/restic-backup.sh' > /etc/cron.d/restic-backup
     chmod 644 /etc/cron.d/restic-backup
-    info "Installed /etc/cron.d/restic-backup"
-  else
-    info "Skipped. Install later with:"
-    info "  echo '30 2 * * * root /usr/local/sbin/restic-backup.sh' > /etc/cron.d/restic-backup"
+    cron_state="installed (02:30 daily)"
   fi
 
-  cat <<EOF
+  local summary folder_note="" base_note=""
+  ((REQUIRE_MOUNT)) || folder_note="  (plain folder - NOT advised)"
+  [[ -n "$SITES_BASE" ]] && base_note=" ($SITES_BASE)"
+  summary="Backup location : $MNT$folder_note
+Sites           : $SITES_MODE$base_note
+Databases       : $DB_MODE
+Retention       : $K_D daily, $K_W weekly, $K_M monthly, $K_Y yearly
+Cron            : $cron_state
 
-Done.
-  Backup disk : $MNT
-  Sites       : $SITES_MODE$( [[ -n "$SITES_BASE" ]] && echo " ($SITES_BASE)" )   (preview: restic-backup.sh --list-sites)
-  Databases   : $DB_MODE
-  Password    : $CONF_DIR/password   (store a copy elsewhere!)
-  Config      : $CONF_DIR/config  (edit + rerun setup to change)
-  Backup      : /usr/local/sbin/restic-backup.sh   (log: /var/log/restic-backup.log)
-  Restore     : restic-restore
-  Excludes    : $CONF_DIR/excludes.txt
-EOF
+Password        : $CONF_DIR/password
+Config          : $CONF_DIR/config  (edit or rerun this setup to change)
+Backup          : /usr/local/sbin/restic-backup.sh   (log: /var/log/restic-backup.log)
+Restore         : restic-restore
+Excludes        : $CONF_DIR/excludes.txt
+Setup log       : $LOGF"
+  if ((pw_new)); then
+    summary+="
+
+NEW repository password created: SAVE $CONF_DIR/password ELSEWHERE TOO (password manager). Without it a restore is impossible."
+  fi
+  ui_msg "Setup complete" "$summary" || true
+  clear 2>/dev/null || true
+  echo "Setup complete."
+  printf '%s\n' "$summary"
 }
 
 # allow sourcing for tests without running

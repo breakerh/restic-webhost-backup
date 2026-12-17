@@ -8,8 +8,9 @@ plain Apache / nginx servers - plus database dumps, a retention policy and an in
 - Retention (default): **7 daily, 4 weekly, 6 monthly, 1 yearly** per repository, changeable during setup.
 - Cache, log and trash folders are excluded (WordPress caches such as WP Rocket, Elementor/Divi,
   LiteSpeed, W3TC; backup plugins; `*.log`; Maildir trash; `node_modules`, ...).
-- `restic-setup.sh` finds a spare disk, lets you choose it, formats it (only if empty and only after
-  confirmation), mounts it, installs restic if needed and asks how to find the sites and databases.
+- `restic-setup.sh` is a whiptail menu tool (same look as `restic-restore`): it finds a spare disk, lets you
+  choose it, formats it (only if empty and only after confirmation), mounts it, installs restic if needed and asks how
+  to find the sites and databases. No disk? You can pick or create a folder instead (works, but not advised).
 - `restic-restore` is a whiptail menu to browse snapshots and restore files, folders or whole databases.
 
 ## Contents
@@ -45,6 +46,10 @@ The setup walks through:
    never offered. If nothing suitable exists it tells you to attach a disk and scans again. It mounts the
    disk, adds a `nofail` UUID line to `/etc/fstab` (the old file is backed up) and grows the filesystem if
    the disk was enlarged.
+   **A folder instead of a disk** is always available as a menu item. You can pick an existing folder or have it
+   created, but this is **not advised**: backups on the same disk are lost together with the data. The setup warns
+   and asks for confirmation; such a folder is recorded with `REQUIRE_MOUNT=0`. Sites that overlap the backup
+   folder are skipped automatically.
 2. **Packages**, including restic (see above).
 3. **What to back up** (sites):
    - **DirectAdmin** (detected automatically): every user in `/home`.
@@ -71,7 +76,8 @@ The setup walks through:
 `/root/restic/config` is a shell file written by the setup (rerun the setup, or edit it by hand):
 
 ```bash
-MNT=/backup                      # where the backup disk is mounted
+MNT=/backup                      # where the backup disk is mounted (or the folder)
+REQUIRE_MOUNT=1                  # 1 = MNT must be a mountpoint (default), 0 = plain folder (not advised)
 SITES_MODE=directadmin           # directadmin | basedir | list
 SITES_BASE=/home/www             # basedir mode only
 DB_MODE=socket                   # directadmin | admin | socket | peruser | none

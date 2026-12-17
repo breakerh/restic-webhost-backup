@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# restic-restore: interactive restore (whiptail) for our per-user restic repos.
+# restic-restore: interactive restore (whiptail) for the per-site restic repos created by restic-setup.sh.
 # Start with:  restic-restore
 set -Eeuo pipefail
 
+CONF_DIR=${RESTIC_CONF_DIR:-/root/restic}
 MNT=/backup
-[[ -r /root/restic/config ]] && . /root/restic/config   # written by restic-setup.sh
+DB_MODE=directadmin
+DB_DEFAULTS_FILE=$CONF_DIR/db.cnf
+[[ -r $CONF_DIR/config ]] && . "$CONF_DIR/config"   # written by restic-setup.sh
 REPO_BASE="$MNT/restic"
-export RESTIC_PASSWORD_FILE="/root/restic/password"
+export RESTIC_PASSWORD_FILE="$CONF_DIR/password"
 DB_BACKUP_PREFIX="$MNT/mysql-dumps"
 DEFAULT_ALT_TARGET="$MNT/restore"
 DA_MYSQL_CONF="/usr/local/directadmin/conf/mysql.conf"
@@ -72,7 +75,7 @@ select_repo() {
     if [[ "$name" == "_mysql" ]]; then
       menu+=("$name" "Database dumps")
     else
-      menu+=("$name" "/home/$name")
+      menu+=("$name" "site / user backup")
     fi
   done
 
@@ -82,7 +85,7 @@ select_repo() {
   fi
 
   whiptail --title "Choose repo" \
-    --menu "Which user / database repo do you want to restore from?" 28 80 20 \
+    --menu "Which site / user (or the database dumps) do you want to restore from?" 28 80 20 \
     "${menu[@]}" 3>&1 1>&2 2>&3
 }
 
@@ -198,7 +201,7 @@ choose_db_client() {
 
 restore_database() {
   local snapshot="$1" path="$2"
-  local client dbhost dbport dbname dbuser dbpass base guess cnf escaped
+  local client dbname dbuser dbpass dbhost base guess cnf escaped use_cfg=0
   local log="$TMPDIR_APP/db-restore.log"
   local -a rc
 
@@ -211,16 +214,32 @@ restore_database() {
   guess="${base%.gz}"
   guess="${guess%.sql}"
 
-  dbhost="localhost"
-  dbport="3306"
+  if ! dbname=$(whiptail --title "Database restore" --inputbox "Target database name (must already exist):" 10 70 "$guess" 3>&1 1>&2 2>&3); then return; fi
 
-  if ! dbname=$(whiptail --title "Database restore" --inputbox "Target database name:" 10 70 "$guess" 3>&1 1>&2 2>&3); then return; fi
+  cnf="$TMPDIR_APP/mysql-client.cnf"
+  umask 077
+  dbuser=""; dbpass=""; dbhost="localhost"
 
-  if [[ -r "$DA_MYSQL_CONF" ]] && confirm "Use the DirectAdmin admin credentials (da_admin) for the import?\n\n(No = enter user/password yourself)"; then
-    # shellcheck disable=SC1090
-    dbuser="$(. "$DA_MYSQL_CONF"; printf '%s' "$user")"
-    dbpass="$(. "$DA_MYSQL_CONF"; printf '%s' "$passwd")"
-  else
+  # 1) the credentials the backup itself uses, if the configured mode allows it
+  case "$DB_MODE" in
+    directadmin)
+      if [[ -r "$DA_MYSQL_CONF" ]] && confirm "Use the DirectAdmin admin credentials (da_admin) for the import?\n\n(No = enter user/password yourself)"; then
+        dbuser="$(. "$DA_MYSQL_CONF"; printf '%s' "$user")"
+        dbpass="$(. "$DA_MYSQL_CONF"; printf '%s' "$passwd")"
+      fi ;;
+    admin)
+      if [[ -r "$DB_DEFAULTS_FILE" ]] && confirm "Use the stored admin credentials ($DB_DEFAULTS_FILE) for the import?\n\n(No = enter user/password yourself)"; then
+        cp "$DB_DEFAULTS_FILE" "$cnf"; use_cfg=1; dbuser="(stored admin user)"
+      fi ;;
+    socket)
+      if confirm "Use the local root login (unix socket) for the import?\n\n(No = enter user/password yourself)"; then
+        printf '[client]\n' > "$cnf"; use_cfg=1; dbuser="root (socket)"
+      fi ;;
+  esac
+
+  # 2) otherwise ask
+  if ((use_cfg == 0)) && [[ -z "$dbuser" ]]; then
+    if ! dbhost=$(whiptail --title "Database restore" --inputbox "Database host:" 10 70 "localhost" 3>&1 1>&2 2>&3); then return; fi
     if ! dbuser=$(whiptail --title "Database restore" --inputbox "Database user:" 10 70 "" 3>&1 1>&2 2>&3); then return; fi
     if ! dbpass=$(whiptail --title "Database restore" --passwordbox "Database password:" 10 70 3>&1 1>&2 2>&3); then return; fi
   fi
@@ -232,29 +251,27 @@ restore_database() {
   fi
 
   # Temporary 0600 client config so the password does not appear in process arguments.
-  cnf="$TMPDIR_APP/mysql-client.cnf"
-  umask 077
-  {
-    printf '[client]\n'
-    escaped="$dbhost"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
-    printf 'host="%s"\n' "$escaped"
-    printf 'port=%s\n' "$dbport"
-    escaped="$dbuser"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
-    printf 'user="%s"\n' "$escaped"
-    escaped="$dbpass"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
-    printf 'password="%s"\n' "$escaped"
-  } >"$cnf"
+  if ((use_cfg == 0)); then
+    {
+      printf '[client]\n'
+      escaped="$dbhost"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+      printf 'host="%s"\n' "$escaped"
+      escaped="$dbuser"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+      printf 'user="%s"\n' "$escaped"
+      escaped="$dbpass"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+      printf 'password="%s"\n' "$escaped"
+    } >"$cnf"
+  fi
+  dbpass=""
 
   : >"$log"
   if ! "$client" --defaults-extra-file="$cnf" --database="$dbname" --execute="SELECT 1;" >/dev/null 2>>"$log"; then
-    dbpass=""
     rm -f "$cnf"
     show_log "Database connection FAILED (does database '$dbname' exist?)" "$log"
     return
   fi
 
-  if ! confirm "IMPORT DATABASE?\n\nBackup:   $path\nSnapshot: $snapshot\nServer:   $dbhost:$dbport\nDatabase: $dbname\nUser:     $dbuser\n\nThis runs the SQL from the backup against the selected database.\nExisting tables are overwritten (the dump contains DROP TABLE)."; then
-    dbpass=""
+  if ! confirm "IMPORT DATABASE?\n\nBackup:   $path\nSnapshot: $snapshot\nDatabase: $dbname\nUser:     $dbuser\n\nThis runs the SQL from the backup against the selected database.\nExisting tables are overwritten (the dump contains DROP TABLE)."; then
     rm -f "$cnf"
     return
   fi
@@ -274,7 +291,6 @@ restore_database() {
     echo "Unsupported database backup extension: $path" >>"$log"
   fi
   set -e
-  dbpass=""
   rm -f "$cnf"
 
   local failed=0 code
@@ -434,12 +450,12 @@ main() {
       continue
     fi
 
-    if [[ "$repo" == "_mysql" ]]; then start="$DB_BACKUP_PREFIX/current"; else start="/home/$repo"; fi
-
     while true; do
       if ! snapshot=$(select_snapshot); then
         break
       fi
+      # start in the (first) folder that was backed up in this snapshot
+      start="$(restic snapshots --json "$snapshot" 2>/dev/null | jq -r '.[0].paths[0] // "/"')"
       browse_snapshot "$snapshot" "$start"
     done
   done

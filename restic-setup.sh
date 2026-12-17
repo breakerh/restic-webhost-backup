@@ -3,7 +3,9 @@
 #
 # What it does:
 #   1. Looks for a usable backup disk and lets you choose. Without a disk you can pick (or create) a
-#      folder instead - possible, but not advised. Formats only an empty disk, after explicit confirmation.
+#      folder instead - possible, but not advised - or use S3-compatible storage (AWS, Hetzner, Wasabi,
+#      Backblaze B2, MinIO, ...). After choosing a disk/folder it also offers an offsite copy to S3.
+#      Formats only an empty disk, after explicit confirmation.
 #   2. Installs restic (distro package, or the official binary as fallback) plus jq and whiptail.
 #   3. Works out WHAT to back up:
 #        - DirectAdmin: every user in /home
@@ -28,6 +30,8 @@ CONF_DIR="/root/restic"
 LOGF="/var/log/restic-setup.log"
 BT="restic backup setup"
 REQUIRE_MOUNT=1
+S3_MODE=none          # none | copy (local + offsite copy) | only (S3 is the only target)
+S3_BASE=""
 export DEBIAN_FRONTEND=noninteractive
 
 # =============================================================== logging + whiptail UI
@@ -193,12 +197,14 @@ choose_target() {
     scan_devices
     items=()
     for i in "${!CAND_DEV[@]}"; do items+=("d$i" "${CAND_DESC[$i]}"); done
-    items+=("folder" "Use a folder on this server (NOT advised)" "rescan" "Scan again")
+    items+=("folder" "Use a folder on this server (NOT advised)" \
+            "s3" "S3-compatible storage (offsite, no local disk needed)" "rescan" "Scan again")
     if ((${#CAND_DEV[@]} == 0)); then
       prompt="No unused disk or partition was found.\n\nRecommended: attach a new disk to this server (for example in your hypervisor) and choose 'Scan again'. It usually shows up as /dev/sdb or /dev/vdb; if not, try: echo '- - -' | tee /sys/class/scsi_host/host*/scan\n\nOr use a folder - possible, but not advised."
     else
       prompt="Where should the backups go? A separate disk is strongly recommended."
     fi
+    prompt+="\n\nS3-compatible storage (AWS, Hetzner, Wasabi, Backblaze B2, MinIO, ...) is also possible, either on its own or as an offsite copy next to a local disk."
     for i in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do prompt+="\n  skipped: $i"; done
 
     if ! choice="$(ui_menu "Backup target" "$prompt" "${items[@]}")"; then
@@ -208,6 +214,10 @@ choose_target() {
     case "$choice" in
       rescan) continue ;;
       folder) choose_folder && return 0 ;;
+      s3) if configure_s3; then
+            S3_MODE=only; MNT="/var/lib/restic-backup"; REQUIRE_MOUNT=0; USE_EXISTING=1
+            return 0
+          fi ;;
       d*) TARGET_DEV="${CAND_DEV[${choice#d}]}"; TARGET_KIND="${CAND_KIND[${choice#d}]}"; return 0 ;;
     esac
   done
@@ -278,21 +288,47 @@ mount_target() {
   info "Mounted: $(df -h --output=source,size,avail "$MNT" | tail -1)"
 }
 
+# Asks (after a disk/folder was chosen) whether to also copy the backups to S3 (offsite).
+offer_s3_copy() {
+  if [[ "$S3_MODE" == copy && -n "$S3_BASE" && -r "$CONF_DIR/s3.env" ]]; then
+    ui_yesno "Offsite copy" "An offsite copy to S3 is already configured:\n\n  $S3_BASE\n\nKeep these settings?" && return 0
+  fi
+  S3_MODE=none
+  ui_yesno "Offsite copy (recommended)" "Also copy the backups to S3-compatible storage?\n\nA local disk does not protect against losing the server or the hypervisor. After every backup run the snapshots are copied to your S3 bucket (AWS, Hetzner, Wasabi, Backblaze B2, MinIO, ...), encrypted with the same repository password." || return 0
+  if configure_s3; then S3_MODE=copy; fi
+}
+
 setup_disk() {
   TARGET_DEV=""; TARGET_KIND=""; USE_EXISTING=0
   if [[ -r "$CONF_DIR/config" ]]; then
-    local old oldreq
+    local old oldreq olds3 oldbase
     old="$(. "$CONF_DIR/config"; printf '%s' "${MNT:-}")"
     oldreq="$(. "$CONF_DIR/config"; printf '%s' "${REQUIRE_MOUNT:-1}")"
-    if [[ -n "$old" && -d "$old" ]] && { [[ "$oldreq" == 0 ]] || mountpoint -q "$old"; }; then
+    olds3="$(. "$CONF_DIR/config"; printf '%s' "${S3_MODE:-none}")"
+    oldbase="$(. "$CONF_DIR/config"; printf '%s' "${S3_BASE:-}")"
+    if [[ "$olds3" == only && -n "$oldbase" ]]; then
+      if ui_yesno "Existing configuration" "The backups are configured to go directly to S3:\n\n  $oldbase\n\nKeep using it?"; then
+        MNT="$old"; REQUIRE_MOUNT=0; S3_MODE=only; S3_BASE="$oldbase"
+        mkdir -p "$MNT/mysql-dumps"; chmod 700 "$MNT" "$MNT/mysql-dumps"
+        return 0
+      fi
+    elif [[ -n "$old" && -d "$old" ]] && { [[ "$oldreq" == 0 ]] || mountpoint -q "$old"; }; then
       if ui_yesno "Existing configuration" "A backup location is already configured:\n\n  $old\n\nKeep using it?"; then
-        MNT="$old"; REQUIRE_MOUNT="$oldreq"; USE_EXISTING=1; return 0
+        MNT="$old"; REQUIRE_MOUNT="$oldreq"; S3_MODE="$olds3"; S3_BASE="$oldbase"
+        mkdir -p "$MNT/restic" "$MNT/mysql-dumps"; chmod 700 "$MNT" "$MNT/restic" "$MNT/mysql-dumps"
+        offer_s3_copy
+        return 0
       fi
     fi
   fi
 
-  say "Looking for a backup disk"
+  say "Looking for a backup target"
   choose_target
+  if [[ "$S3_MODE" == only ]]; then
+    info "Backups go directly to $S3_BASE; dumps are staged in $MNT"
+    mkdir -p "$MNT/mysql-dumps"; chmod 700 "$MNT" "$MNT/mysql-dumps"
+    return 0
+  fi
   if ((USE_EXISTING)); then
     info "Using existing path $MNT (REQUIRE_MOUNT=$REQUIRE_MOUNT)."
   else
@@ -306,6 +342,50 @@ setup_disk() {
   fi
   mkdir -p "$MNT/restic" "$MNT/mysql-dumps"
   chmod 700 "$MNT" "$MNT/restic" "$MNT/mysql-dumps"
+  offer_s3_copy
+}
+
+# S3-compatible storage: asks for endpoint, bucket, keys; stores them in s3.env and tests the login.
+configure_s3() {
+  local endpoint bucket prefix region key secret out rc
+  endpoint="$(ui_input "S3 storage" "Endpoint URL of the S3-compatible service, including https://\n\nExamples:\n  https://s3.eu-central-1.amazonaws.com   (AWS)\n  https://fsn1.your-objectstorage.com     (Hetzner)\n  https://s3.eu-central-2.wasabisys.com   (Wasabi)\n  https://s3.eu-central-003.backblazeb2.com (Backblaze B2)\n  https://minio.example.com               (MinIO)" "${S3_ENDPOINT:-https://s3.amazonaws.com}")" || return 1
+  endpoint="${endpoint%/}"
+  [[ "$endpoint" == http://* || "$endpoint" == https://* ]] || { ui_msg "Invalid endpoint" "The endpoint must start with https:// (or http://)."; return 1; }
+  [[ "$endpoint" == http://* ]] && { ui_yesno "Unencrypted connection" "http:// sends data unencrypted over the network (restic itself encrypts the backup, but credentials and metadata are exposed).\n\nContinue anyway?" no || return 1; }
+  bucket="$(ui_input "S3 storage" "Bucket name (it must already exist):" "")" || return 1
+  [[ "$bucket" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { ui_msg "Invalid bucket" "Please enter a valid bucket name."; return 1; }
+  prefix="$(ui_input "S3 storage" "Folder (prefix) inside the bucket. One repository per site is created below it.\n\nUse a separate prefix per server." "$(hostname -s)")" || return 1
+  prefix="${prefix#/}"; prefix="${prefix%/}"
+  region="$(ui_input "S3 storage" "Region (optional - AWS needs it, many others do not), e.g. eu-central-1:" "")" || return 1
+  key="$(ui_input "S3 storage" "Access key ID:" "")" || return 1
+  secret="$(ui_pass "S3 storage" "Secret access key:")" || return 1
+  [[ -n "$key" && -n "$secret" ]] || { ui_msg "Missing keys" "Access key and secret key are required."; return 1; }
+
+  ( umask 077
+    {
+      printf 'AWS_ACCESS_KEY_ID=%q\n' "$key"
+      printf 'AWS_SECRET_ACCESS_KEY=%q\n' "$secret"
+      if [[ -n "$region" ]]; then printf 'AWS_DEFAULT_REGION=%q\n' "$region"; fi
+    } > "$CONF_DIR/s3.env" )
+  chmod 600 "$CONF_DIR/s3.env"
+  S3_BASE="s3:$endpoint/$bucket${prefix:+/$prefix}"
+
+  # Probe: opening a repository that does not exist yet answers "key does not exist" when the
+  # endpoint, bucket and keys are fine, and something else (access denied, no such bucket, ...) when not.
+  ui_info "Testing the connection to $S3_BASE ..."
+  rc=0
+  out="$( ( set -a; . "$CONF_DIR/s3.env"; set +a
+            RESTIC_PASSWORD_FILE="$CONF_DIR/password" timeout 90 restic -r "$S3_BASE/_probe" cat config ) 2>&1 )" || rc=$?
+  log "S3 probe rc=$rc: $out"
+  if ((rc == 0)) || { grep -qiE 'key does not exist|NoSuchKey' <<<"$out" \
+        && ! grep -qiE 'NoSuchBucket|bucket does not exist|Access ?Denied|SignatureDoesNotMatch|InvalidAccessKeyId' <<<"$out"; }; then
+    ui_msg "S3 works" "Connection OK:\n\n  $S3_BASE"
+    return 0
+  fi
+  local t; t="$(mktemp /tmp/restic-s3-err.XXXXXX)"; printf '%s\n' "$out" > "$t"
+  ui_text "S3 connection FAILED (check endpoint, bucket, keys, region)" "$t"; rm -f "$t"
+  ui_yesno "Save anyway?" "The connection test failed. Save these S3 settings anyway?" no && return 0
+  return 1
 }
 
 # =============================================================== packages
@@ -713,6 +793,8 @@ write_config() {
     printf 'SITES_MODE=%q\n' "$SITES_MODE"
     printf 'SITES_BASE=%q\n' "$SITES_BASE"
     printf 'DB_MODE=%q\n' "$DB_MODE"
+    printf 'S3_MODE=%q\n' "$S3_MODE"
+    printf 'S3_BASE=%q\n' "$S3_BASE"
     printf 'KEEP=%q\n' "--keep-daily $K_D --keep-weekly $K_W --keep-monthly $K_M --keep-yearly $K_Y"
   } > "$CONF_DIR/config"
   chmod 600 "$CONF_DIR/config"
@@ -751,20 +833,21 @@ main() {
   ensure_whiptail
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
 
-  ui_msg "Welcome" "This setup prepares restic backups:\n\n  - a backup disk or folder\n  - one repository per site / user\n  - database dumps\n  - nightly schedule and a restore menu\n\nOS: ${PRETTY_NAME:-unknown}   DirectAdmin: $([[ $DA == 1 ]] && echo yes || echo no)\n\nNothing is formatted, mounted or scheduled without asking." || exit 0
+  ui_msg "Welcome" "This setup prepares restic backups:\n\n  - a backup disk or folder, and/or S3-compatible storage\n  - one repository per site / user\n  - database dumps\n  - nightly schedule and a restore menu\n\nOS: ${PRETTY_NAME:-unknown}   DirectAdmin: $([[ $DA == 1 ]] && echo yes || echo no)\n\nNothing is formatted, mounted or scheduled without asking." || exit 0
 
-  setup_disk
   install_packages
-  configure_sites
-  configure_db
-  configure_retention
-  write_config
 
   say "Repository password"
   local pw_new=0
   if [[ ! -f "$CONF_DIR/password" ]]; then
     openssl rand -base64 32 > "$CONF_DIR/password"; chmod 600 "$CONF_DIR/password"; pw_new=1
   fi
+
+  setup_disk
+  configure_sites
+  configure_db
+  configure_retention
+  write_config
 
   ui_info "Installing scripts ..."
   install_file restic-backup.sh /usr/local/sbin/restic-backup.sh 700
@@ -787,10 +870,15 @@ main() {
     cron_state="installed (02:30 daily)"
   fi
 
-  local summary folder_note="" base_note=""
+  local summary folder_note="" base_note="" s3_note="none"
   ((REQUIRE_MOUNT)) || folder_note="  (plain folder - NOT advised)"
+  case "$S3_MODE" in
+    copy) s3_note="offsite copy to $S3_BASE" ;;
+    only) s3_note="S3 only: $S3_BASE (dumps staged in $MNT)"; folder_note="" ;;
+  esac
   [[ -n "$SITES_BASE" ]] && base_note=" ($SITES_BASE)"
   summary="Backup location : $MNT$folder_note
+S3 / offsite    : $s3_note
 Sites           : $SITES_MODE$base_note
 Databases       : $DB_MODE
 Retention       : $K_D daily, $K_W weekly, $K_M monthly, $K_Y yearly

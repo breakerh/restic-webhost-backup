@@ -10,7 +10,7 @@ plain Apache / nginx servers - plus database dumps, a retention policy and an in
   LiteSpeed, W3TC; backup plugins; `*.log`; Maildir trash; `node_modules`, ...).
 - `restic-setup.sh` is a whiptail menu tool (same look as `restic-restore`): it finds a spare disk, lets you
   choose it, formats it (only if empty and only after confirmation), mounts it, installs restic if needed and asks how
-  to find the sites and databases. No disk? You can pick or create a folder instead (works, but not advised).
+  to find the sites and databases. No disk? You can pick or create a folder instead (works, but not advised) or use S3-compatible storage.
 - `restic-restore` is a whiptail menu to browse snapshots and restore files, folders or whole databases.
 
 ## Contents
@@ -50,6 +50,12 @@ The setup walks through:
    created, but this is **not advised**: backups on the same disk are lost together with the data. The setup warns
    and asks for confirmation; such a folder is recorded with `REQUIRE_MOUNT=0`. Sites that overlap the backup
    folder are skipped automatically.
+   **S3-compatible storage** (AWS, Hetzner, Wasabi, Backblaze B2, MinIO, ...) is a menu item too, either as the
+   only target (nothing stored locally except a staging folder for the database dumps) or - offered after you have
+   chosen a disk or folder - as an **offsite copy**: after every backup run the snapshots are copied to the bucket
+   with `restic copy` (destination repositories are created with `--copy-chunker-params`, so deduplication works).
+   The setup asks for endpoint, bucket, prefix (default: the hostname), region (optional) and keys, and tests the
+   login. The keys are stored in `/root/restic/s3.env` (0600); the repository password is the same for local and S3.
 2. **Packages**, including restic (see above).
 3. **What to back up** (sites):
    - **DirectAdmin** (detected automatically): every user in `/home`.
@@ -78,6 +84,9 @@ The setup walks through:
 ```bash
 MNT=/backup                      # where the backup disk is mounted (or the folder)
 REQUIRE_MOUNT=1                  # 1 = MNT must be a mountpoint (default), 0 = plain folder (not advised)
+S3_MODE=none                     # none | copy (local + offsite copy) | only (S3 is the only target)
+S3_BASE=s3:https://s3.example.com/bucket/myserver   # one repository per site below this
+S3_KEEP=                         # retention on S3 (default: same as KEEP)
 SITES_MODE=directadmin           # directadmin | basedir | list
 SITES_BASE=/home/www             # basedir mode only
 DB_MODE=socket                   # directadmin | admin | socket | peruser | none
@@ -106,6 +115,7 @@ Preview what will be backed up with `restic-backup.sh --list-sites`.
 | `/root/restic/password` | repository password (0600) |
 | `/root/restic/config` | settings above |
 | `/root/restic/sites.conf`, `db.cnf`, `db-users.conf` | site list / DB credentials, depending on the modes |
+| `/root/restic/s3.env` | S3 access keys (0600), only when S3 is used |
 | `/root/restic/excludes.txt` | exclude patterns |
 | `/usr/local/sbin/restic-backup.sh` | nightly job |
 | `/usr/local/sbin/restic-restore` | restore menu |
@@ -122,6 +132,7 @@ Edit `/root/restic/excludes.txt`; patterns without a leading `/` match at any de
 restic-restore
 ```
 
+0. with an offsite copy configured: choose to restore from the local repositories or from S3
 1. choose a repo (a site/user, or `_mysql`)
 2. choose a snapshot (the menu starts in the folder that was backed up)
 3. browse and select a file or folder, then restore it to its **original location** (with an optional dry
@@ -147,8 +158,11 @@ restic -r /backup/restic/<name> restore latest --target /tmp/restore --include /
 ## Important notes
 
 - If the backup disk is attached to the same host/hypervisor as the data it protects, it is **not an
-  offsite backup**. Consider copying the repositories elsewhere, e.g. `restic copy` to S3 / Backblaze B2.
+  offsite backup**: choose the S3 offsite copy in the setup (or copy the repositories elsewhere yourself).
 - Test a restore after setup (use "another target root" first).
+- With S3, make sure the bucket exists and the keys may list, read, write and delete objects (prune deletes).
+  On S3 the weekly check only verifies metadata (reading all data would cost bandwidth). `restic copy`
+  uploads the whole snapshot on the first run, so the first nightly run can take long.
 - Dumps use `--single-transaction` (consistent for InnoDB; MyISAM tables are not locked consistently).
 - cron runs with a minimal `PATH`; the backup script adds `/usr/local/bin` and friends itself.
 - Database passwords are never put on a command line; temporary option files are 0600 and removed.

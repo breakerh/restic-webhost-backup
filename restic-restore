@@ -8,8 +8,13 @@ MNT=/backup
 DB_MODE=directadmin
 REQUIRE_MOUNT=1
 DB_DEFAULTS_FILE=$CONF_DIR/db.cnf
+S3_MODE=none
+S3_BASE=""
+S3_ENV=$CONF_DIR/s3.env
 [[ -r $CONF_DIR/config ]] && . "$CONF_DIR/config"   # written by restic-setup.sh
+if [[ $S3_MODE != none && -r $S3_ENV ]]; then set -a; . "$S3_ENV"; set +a; fi
 REPO_BASE="$MNT/restic"
+[[ $S3_MODE == only ]] && REPO_BASE="$S3_BASE"
 export RESTIC_PASSWORD_FILE="$CONF_DIR/password"
 DB_BACKUP_PREFIX="$MNT/mysql-dumps"
 DEFAULT_ALT_TARGET="$MNT/restore"
@@ -20,7 +25,7 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-if [[ $REQUIRE_MOUNT == 1 ]] && ! mountpoint -q "$MNT"; then
+if [[ $S3_MODE != only && $REQUIRE_MOUNT == 1 ]] && ! mountpoint -q "$MNT"; then
   echo "$MNT is not mounted!" >&2
   exit 1
 fi
@@ -66,19 +71,39 @@ human_size() {
   fi
 }
 
-# Choose which repo (a user or _mysql)
+# In copy mode: restore from the local repositories or from the offsite S3 copy.
+select_source() {
+  if [[ $S3_MODE == copy ]]; then
+    local c
+    c=$(whiptail --title "Restore from" --menu "Where do you want to restore from?" 14 78 2 \
+      local "Local backup disk / folder ($MNT/restic)" \
+      s3 "Offsite copy on S3 ($S3_BASE)" 3>&1 1>&2 2>&3) || return 1
+    if [[ $c == s3 ]]; then REPO_BASE="$S3_BASE"; else REPO_BASE="$MNT/restic"; fi
+  fi
+  return 0
+}
+
+# Choose which repo (a site/user or _mysql)
 select_repo() {
   local -a menu=()
   local d name
-  for d in "$REPO_BASE"/*/; do
-    [[ -f "$d/config" ]] || continue
-    name="$(basename "$d")"
-    if [[ "$name" == "_mysql" ]]; then
-      menu+=("$name" "Database dumps")
-    else
-      menu+=("$name" "site / user backup")
-    fi
-  done
+  if [[ $REPO_BASE == s3:* ]]; then
+    # repositories on S3 cannot be listed: use the configured sites
+    while IFS=$'\t' read -r name _; do
+      [[ -n "$name" ]] && menu+=("$name" "site / user backup")
+    done < <(/usr/local/sbin/restic-backup.sh --list-sites 2>/dev/null)
+    menu+=("_mysql" "Database dumps")
+  else
+    for d in "$REPO_BASE"/*/; do
+      [[ -f "$d/config" ]] || continue
+      name="$(basename "$d")"
+      if [[ "$name" == "_mysql" ]]; then
+        menu+=("$name" "Database dumps")
+      else
+        menu+=("$name" "site / user backup")
+      fi
+    done
+  fi
 
   if ((${#menu[@]} == 0)); then
     err "No repos found in $REPO_BASE"
@@ -86,7 +111,7 @@ select_repo() {
   fi
 
   whiptail --title "Choose repo" \
-    --menu "Which site / user (or the database dumps) do you want to restore from?" 28 80 20 \
+    --menu "Which site / user (or the database dumps) do you want to restore from?\n\nSource: $REPO_BASE" 28 90 18 \
     "${menu[@]}" 3>&1 1>&2 2>&3
 }
 
@@ -440,6 +465,7 @@ browse_snapshot() {
 main() {
   local repo snapshot start
 
+  select_source || exit 0
   while true; do
     if ! repo=$(select_repo); then
       break

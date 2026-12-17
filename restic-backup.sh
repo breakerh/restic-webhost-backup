@@ -5,7 +5,10 @@
 #
 #   restic-backup.sh              run the backup
 #   restic-backup.sh --list-sites print the sites that would be backed up (name<TAB>path)
-#   restic-backup.sh --init       create missing restic repositories and exit
+#   restic-backup.sh --init       create missing restic repositories (local and/or S3) and exit
+#
+# Targets (S3_MODE in the config): none = local repos only, copy = local repos + offsite copy to
+# S3-compatible storage after every run, only = repos live directly on S3 (no local backup disk).
 set -uo pipefail
 # cron runs with a minimal PATH; mysqldump/restic may live in /usr/local/bin
 export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -22,8 +25,17 @@ DB_USERS_FILE=$CONF_DIR/db-users.conf     # peruser mode: lines "database|user|h
 DA_MYSQL_CONF=/usr/local/directadmin/conf/mysql.conf
 EXCLUDES=$CONF_DIR/excludes.txt
 KEEP="--keep-daily 7 --keep-weekly 4 --keep-monthly 6 --keep-yearly 1"
+S3_MODE=none                      # none | copy | only
+S3_BASE=""                        # s3:https://endpoint/bucket/prefix  (one repo per site below it)
+S3_ENV=$CONF_DIR/s3.env           # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_DEFAULT_REGION
+S3_KEEP=""                        # retention on S3 (default: same as KEEP)
 # shellcheck disable=SC1091
 [[ -r $CONF_DIR/config ]] && . "$CONF_DIR/config"
+[[ -n $S3_KEEP ]] || S3_KEEP=$KEEP
+if [[ $S3_MODE != none ]]; then
+  # shellcheck disable=SC1090
+  [[ -r $S3_ENV ]] && { set -a; . "$S3_ENV"; set +a; }
+fi
 
 export RESTIC_PASSWORD_FILE=$CONF_DIR/password
 LOG=${RESTIC_LOG:-/var/log/restic-backup.log}
@@ -63,19 +75,45 @@ list_sites() {
 
 valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 
-init_repo() { [[ -f $1/config ]] || restic init --repo "$1"; }
+# Primary repository of a site: local, or on S3 in "only" mode.
+primary_repo() { if [[ $S3_MODE == only ]]; then printf '%s/%s' "$S3_BASE" "$1"; else printf '%s/restic/%s' "$MNT" "$1"; fi; }
+s3_repo() { printf '%s/%s' "$S3_BASE" "$1"; }
+repo_exists() { restic -r "$1" cat config >/dev/null 2>&1; }
+init_repo() { repo_exists "$1" || restic init --repo "$1"; }
+# copy mode: the S3 repo is created with the same chunker parameters so deduplication keeps working
+init_s3_copy() { # name
+  local dst; dst="$(s3_repo "$1")"
+  repo_exists "$dst" || restic -r "$dst" init --from-repo "$(primary_repo "$1")" \
+    --from-password-file "$RESTIC_PASSWORD_FILE" --copy-chunker-params
+}
+init_site() { # name
+  init_repo "$(primary_repo "$1")" >/dev/null || return 1
+  [[ $S3_MODE == copy ]] && { init_s3_copy "$1" >/dev/null || return 1; }
+  return 0
+}
+offsite_copy() { # name: copy mode only
+  [[ $S3_MODE == copy ]] || return 0
+  local src dst; src="$(primary_repo "$1")"; dst="$(s3_repo "$1")"
+  init_s3_copy "$1" >/dev/null || { echo "S3 repo for $1 could not be created"; FAIL=1; return; }
+  restic -r "$dst" copy --from-repo "$src" --from-password-file "$RESTIC_PASSWORD_FILE" || FAIL=1
+  restic -r "$dst" forget --prune $S3_KEEP || FAIL=1
+}
 
 init_repos() {
   local name path
   while IFS=$'\t' read -r name path; do
     valid_name "$name" || { echo "invalid site name '$name', skipped"; continue; }
-    init_repo "$MNT/restic/$name" >/dev/null || return 1
-    echo "repo ready: $MNT/restic/$name"
+    init_site "$name" || { echo "FAILED to create repository for $name"; return 1; }
+    echo "repo ready: $(primary_repo "$name")"
   done < <(list_sites)
-  init_repo "$MNT/restic/_mysql" >/dev/null && echo "repo ready: $MNT/restic/_mysql"
+  init_site _mysql && echo "repo ready: $(primary_repo _mysql)"
 }
 
-check_mount() { [[ $REQUIRE_MOUNT != 1 && -d $MNT ]] || mountpoint -q "$MNT"; }
+# S3-only needs no backup disk, just a local staging folder for the database dumps.
+check_mount() {
+  if [[ $S3_MODE == only ]]; then mkdir -p "$MNT"; return 0; fi
+  [[ $REQUIRE_MOUNT != 1 && -d $MNT ]] || mountpoint -q "$MNT"
+}
 
 case "${1:-}" in
   --list-sites) list_sites; exit $? ;;
@@ -149,9 +187,11 @@ if [[ $DB_MODE != none ]]; then
     n=$(find "$DUMPDIR/current" -name '*.sql.gz' | wc -l)
     echo "database dumps: $n"
     if (( n == 0 )); then echo "no database dumps were created"; FAIL=1; fi
-    init_repo "$MNT/restic/_mysql" >/dev/null
-    restic -r "$MNT/restic/_mysql" backup --tag mysql "$DUMPDIR/current" || FAIL=1
-    restic -r "$MNT/restic/_mysql" forget --prune $KEEP || FAIL=1
+    init_site _mysql || FAIL=1
+    if [[ $S3_MODE == only ]]; then dbkeep=$S3_KEEP; else dbkeep=$KEEP; fi
+    restic -r "$(primary_repo _mysql)" backup --tag mysql "$DUMPDIR/current" || FAIL=1
+    restic -r "$(primary_repo _mysql)" forget --prune $dbkeep || FAIL=1
+    offsite_copy _mysql
   fi
 fi
 
@@ -164,20 +204,30 @@ while IFS=$'\t' read -r name path; do
   if [[ $MNT == "$path" || $MNT == "$path"/* || $path == "$MNT"/* ]]; then
     echo "site $name: $path overlaps the backup location $MNT, skipped"; continue
   fi
-  repo="$MNT/restic/$name"
-  init_repo "$repo" >/dev/null || { FAIL=1; continue; }
+  repo="$(primary_repo "$name")"
+  init_site "$name" || { echo "site $name: repository could not be created"; FAIL=1; continue; }
   exclude_opt=(); [[ -f $EXCLUDES ]] && exclude_opt=(--exclude-file "$EXCLUDES")
   restic -r "$repo" backup "$path" --tag "$name" --one-file-system --exclude-caches "${exclude_opt[@]}" \
     || FAIL=1   # exit 3 = some files unreadable; also counted as a failure
-  restic -r "$repo" forget --prune $KEEP || FAIL=1
+  if [[ $S3_MODE == only ]]; then sitekeep=$S3_KEEP; else sitekeep=$KEEP; fi
+  restic -r "$repo" forget --prune $sitekeep || FAIL=1
+  offsite_copy "$name"
 done < <(list_sites)
 (( sites_found > 0 )) || { echo "no sites found (SITES_MODE=$SITES_MODE)"; FAIL=1; }
 
 # ------------------------------------------------------------------ weekly integrity check (Sunday)
 if [[ $(date +%u) == 7 ]]; then
-  for r in "$MNT"/restic/*/; do
-    restic -r "$r" check --read-data-subset=5% || FAIL=1
-  done
+  if [[ $S3_MODE == only ]]; then
+    # on S3 only metadata is verified (reading all data would cost bandwidth)
+    while IFS=$'\t' read -r name path; do
+      valid_name "$name" && { restic -r "$(primary_repo "$name")" check || FAIL=1; }
+    done < <(list_sites)
+    restic -r "$(primary_repo _mysql)" check || FAIL=1
+  else
+    for r in "$MNT"/restic/*/; do
+      restic -r "$r" check --read-data-subset=5% || FAIL=1
+    done
+  fi
 fi
 
 echo "===== $(date) done, fail=$FAIL ====="

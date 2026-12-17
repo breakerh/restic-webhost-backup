@@ -38,5 +38,5 @@ Pricing is based on the number of servers and the support level. **Contact for a
 
 ## Contact
 
-Email **bhammer93@gmail.com** with the subject "restic-directadmin-backup license", including your company
+Email **bhammer93@gmail.com** with the subject "restic-webhost-backup license", including your company
 name and roughly how many servers you manage.

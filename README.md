@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🗄️ restic-directadmin-backup
+# 🗄️ restic-webhost-backup
 
 **Per-site [restic](https://restic.net) backups for web servers** — DirectAdmin out of the box,
 but just as happy on plain Apache / nginx. Database dumps, retention, offsite copy to S3
@@ -63,8 +63,8 @@ repository, applies the retention policy and — if configured — copies the ne
 ## 🚀 Quick start
 
 ```bash
-git clone https://github.com/breakerh/restic-directadmin-backup.git
-cd restic-directadmin-backup
+git clone https://github.com/breakerh/restic-webhost-backup.git
+cd restic-webhost-backup
 sudo ./restic-setup.sh          # optional: -m /other/mountpoint (default /backup)
 ```
 

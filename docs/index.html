@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>restic-directadmin-backup</title>
+<title>restic-webhost-backup</title>
 <meta name="description" content="Per-site restic backups for DirectAdmin, Apache and nginx servers, with database dumps, S3 offsite copy and an interactive restore menu.">
 <style>
   :root {
@@ -78,7 +78,7 @@
 <body>
 <nav><div class="wrap">
   <a class="brand" href="#top">restic<b>-</b>directadmin<b>-</b>backup</a>
-  <div class="links"><a href="#features">Features</a><a href="#how">How it works</a><a href="#setup">Setup</a><a href="#restore">Restore</a><a href="#license">License</a><a href="https://github.com/breakerh/restic-directadmin-backup">GitHub</a></div>
+  <div class="links"><a href="#features">Features</a><a href="#how">How it works</a><a href="#setup">Setup</a><a href="#restore">Restore</a><a href="#license">License</a><a href="https://github.com/breakerh/restic-webhost-backup">GitHub</a></div>
 </div></nav>
 
 <header class="hero" id="top"><div class="wrap">
@@ -87,18 +87,18 @@
   <p class="lead">One restic repository per site or user, database dumps, a sane retention policy, an optional offsite copy to S3 and an interactive restore menu. DirectAdmin works out of the box; other servers are detected from their Apache or nginx configuration.</p>
   <div class="btns">
     <a class="btn primary" href="#setup">Get started</a>
-    <a class="btn" href="https://github.com/breakerh/restic-directadmin-backup">View on GitHub</a>
+    <a class="btn" href="https://github.com/breakerh/restic-webhost-backup">View on GitHub</a>
   </div>
   <div class="term copy">
     <div class="bar"><i></i><i></i><i></i><span>root@server</span></div>
 <pre><span class="c"># install and run the wizard</span>
-git clone https://github.com/breakerh/restic-directadmin-backup.git
-cd restic-directadmin-backup
+git clone https://github.com/breakerh/restic-webhost-backup.git
+cd restic-webhost-backup
 sudo ./restic-setup.sh
 
 <span class="c"># later, when you need something back</span>
 <span class="g">restic-restore</span></pre>
-    <button type="button" data-copy="git clone https://github.com/breakerh/restic-directadmin-backup.git&#10;cd restic-directadmin-backup&#10;sudo ./restic-setup.sh">Copy</button>
+    <button type="button" data-copy="git clone https://github.com/breakerh/restic-webhost-backup.git&#10;cd restic-webhost-backup&#10;sudo ./restic-setup.sh">Copy</button>
   </div>
 </div></header>
 
@@ -159,11 +159,11 @@ sudo ./restic-setup.sh
     <div class="card"><span class="tag">free</span><h3>Noncommercial</h3><p>Your own servers, hobby and personal projects, learning, research, charities and education — under the PolyForm Noncommercial License 1.0.0.</p></div>
     <div class="card"><span class="tag">commercial</span><h3>Freelancers, agencies, hosting, companies</h3><p>Any business use, including work on clients' servers, needs a commercial license. It includes updates and email support with a first response within 24 hours on business days.</p></div>
   </div>
-  <p class="note">Questions or a quote: <a href="mailto:bhammer93@gmail.com?subject=restic-directadmin-backup%20license">bhammer93@gmail.com</a> · <a href="https://github.com/breakerh/restic-directadmin-backup/blob/main/COMMERCIAL.md">what counts as commercial</a></p>
+  <p class="note">Questions or a quote: <a href="mailto:bhammer93@gmail.com?subject=restic-webhost-backup%20license">bhammer93@gmail.com</a> · <a href="https://github.com/breakerh/restic-webhost-backup/blob/main/COMMERCIAL.md">what counts as commercial</a></p>
 </div></section>
 
 <footer><div class="wrap">
-  PolyForm Noncommercial 1.0.0 · commercial license available · <a href="https://github.com/breakerh/restic-directadmin-backup">github.com/breakerh/restic-directadmin-backup</a> · built on <a href="https://restic.net">restic</a>
+  PolyForm Noncommercial 1.0.0 · commercial license available · <a href="https://github.com/breakerh/restic-webhost-backup">github.com/breakerh/restic-webhost-backup</a> · built on <a href="https://restic.net">restic</a>
 </div></footer>
 
 <script>

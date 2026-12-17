@@ -72,6 +72,14 @@ ui_menu() { # title text tag desc [tag desc ...] -> tag on stdout
   h=$(($(lines_of "$text") + lh + 7)); ((h > UH)) && h=$UH
   whiptail --backtitle "$BT" --title "$title" --menu "$text" "$h" "$UW" "$lh" "$@" 3>&1 1>&2 2>&3
 }
+ui_checklist() { # title text tag desc on|off [...] -> selected tags, one per line
+  local title="$1" text="$2"; shift 2
+  ui_dims
+  local n=$(($# / 3)) lh h
+  lh=$n; ((lh > UH - 10)) && lh=$((UH - 10)); ((lh < 3)) && lh=3
+  h=$(($(lines_of "$text") + lh + 7)); ((h > UH)) && h=$UH
+  whiptail --backtitle "$BT" --title "$title" --separate-output --checklist "$text" "$h" "$UW" "$lh" "$@" 3>&1 1>&2 2>&3
+}
 ui_text() { # title file
   ui_dims
   whiptail --backtitle "$BT" --title "$1" --scrolltext --textbox "$2" "$UH" "$UW" 1>&2
@@ -432,7 +440,11 @@ build_site_list() {
     while printf '%s\n' "${names[@]+"${names[@]}"}" | grep -qx -- "$n"; do n="$name-$j"; j=$((j+1)); done
     names+=("$n"); paths+=("$root")
     case "$root" in
-      /var/www/html|/usr/share/nginx/html|/usr/share/nginx/www) notes+=("default placeholder page") ;;
+      /var/www/html|/usr/share/nginx/html|/usr/share/nginx/www)
+        # only a placeholder if the vhost has no name or the folder holds nothing but index*.html
+        if [[ "$sn" == "-" || -z "$sn" ]] || ! find "$root" -mindepth 1 -maxdepth 1 ! -name 'index*.html' 2>/dev/null | grep -q .; then
+          notes+=("default placeholder page")
+        else notes+=(""); fi ;;
       *) notes+=("") ;;
     esac
   done
@@ -470,22 +482,61 @@ sites_from_scan() {
   } > "$CONF_DIR/sites.conf"
   rm -f "$tmp"; chmod 600 "$CONF_DIR/sites.conf"
 
+  select_sites || return 1
   while true; do
-    ui_text "Sites found in the web server configuration (name|path)" "$CONF_DIR/sites.conf"
-    c="$(ui_menu "Sites" "Use this list?" \
-      accept "Yes, back up these sites" \
-      edit "Edit the list first" \
+    c="$(ui_menu "Sites" "Selection saved in $CONF_DIR/sites.conf" \
+      accept "Continue with these sites" \
+      select "Change the selection (tick or untick sites)" \
+      add "Add a location that was not found" \
+      edit "Edit the list in a text editor (rename repositories, change paths)" \
       base "Use a base folder instead" \
-      manual "Enter the locations manually")" || return 1
+      manual "Start over and enter the locations manually")" || return 1
     case "$c" in
-      accept) SITES_MODE=list; return 0 ;;
-      edit) edit_file "$CONF_DIR/sites.conf"
-            if grep -qv '^[[:space:]]*#\|^[[:space:]]*$' "$CONF_DIR/sites.conf"; then SITES_MODE=list; return 0; fi
-            ui_msg "Empty list" "The list is empty." ;;
+      accept)
+        if grep -qv '^[[:space:]]*#\|^[[:space:]]*$' "$CONF_DIR/sites.conf"; then SITES_MODE=list; return 0; fi
+        ui_msg "Empty list" "No sites are selected." ;;
+      select) select_sites || true ;;
+      add) add_site ;;
+      edit) edit_file "$CONF_DIR/sites.conf" ;;
       base) return 1 ;;
       manual) sites_manual || true; return 0 ;;
     esac
   done
+}
+
+# Checklist over sites.conf (commented lines show up unticked). Rewrites the file with the selection.
+select_sites() {
+  local line name path on rest sel
+  local -a names=() paths=() items=()
+  while IFS= read -r line; do
+    [[ -z "${line// }" || "$line" == "# name|path"* || "$line" == "# Generated"* ]] && continue
+    on=on; [[ "$line" == \#* ]] && { on=off; line="${line#\#}"; }
+    line="${line%%   #*}"
+    name="${line%%|*}"; path="${line#*|}"
+    [[ "$name" == "$line" || -z "$name" ]] && continue
+    names+=("$name"); paths+=("$path"); items+=("$name" "$path" "$on")
+  done < "$CONF_DIR/sites.conf"
+  ((${#names[@]})) || { ui_msg "Nothing to select" "The list is empty."; return 1; }
+  sel="$(ui_checklist "Sites to back up" "Space = tick/untick, Enter = confirm. Every ticked site becomes its own restic repository (name = repository, right = folder)." "${items[@]}")" || return 1
+  {
+    echo "# name|path  - one restic repository per line. Lines starting with # are ignored."
+    local i
+    for i in "${!names[@]}"; do
+      if printf '%s\n' "$sel" | grep -qxF -- "${names[$i]}"; then printf '%s|%s\n' "${names[$i]}" "${paths[$i]}"
+      else printf '#%s|%s\n' "${names[$i]}" "${paths[$i]}"; fi
+    done
+  } > "$CONF_DIR/sites.conf"
+  chmod 600 "$CONF_DIR/sites.conf"
+}
+
+add_site() {
+  local p name def
+  p="$(ui_input "Add a location" "Absolute path to back up:" "")" || return 0
+  p="${p%/}"; [[ -n "$p" ]] || return 0
+  [[ -d "$p" ]] || { ui_msg "Not found" "$p is not a directory."; return 0; }
+  def="$(sanitize "$(basename "$p")")"
+  name="$(ui_input "Repository name" "Name for $p (letters, digits . _ -):" "$def")" || return 0
+  printf '%s|%s\n' "$(sanitize "${name:-$def}")" "$p" >> "$CONF_DIR/sites.conf"
 }
 
 sites_from_base() {

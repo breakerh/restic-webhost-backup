@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 breakerh (https://github.com/breakerh)
+# Free for noncommercial use. Freelance, agency and hosting use is commercial and needs a license: see COMMERCIAL.md
 # restic-setup.sh - interactive (whiptail) restic backup setup for web servers (DirectAdmin, Apache, nginx, ...).
 #
 # What it does:
@@ -810,7 +813,7 @@ main() {
   while getopts "m:h" opt; do
     case "$opt" in
       m) MNT="${OPTARG%/}" ;;
-      *) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 0 ;;
+      *) sed -n '5,26p' "${BASH_SOURCE[0]}"; exit 0 ;;
     esac
   done
   [[ $EUID -eq 0 ]] || { echo "ERROR: run this script as root." >&2; exit 1; }

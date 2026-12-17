@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 breakerh (https://github.com/breakerh)
+# Free for noncommercial use. Freelance, agency and hosting use is commercial and needs a license: see COMMERCIAL.md
 # Nightly backup: one restic repo per site/user + database dumps.
 # Installed by restic-setup.sh as /usr/local/sbin/restic-backup.sh.
 # Configuration: /root/restic/config (written by restic-setup.sh).

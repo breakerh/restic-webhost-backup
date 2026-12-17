@@ -11,7 +11,8 @@ and an interactive restore menu included.
 ![DirectAdmin](https://img.shields.io/badge/DirectAdmin-supported-1B6AC9)
 ![Apache / nginx](https://img.shields.io/badge/Apache%20%2F%20nginx-supported-brightgreen)
 ![S3](https://img.shields.io/badge/S3--compatible-offsite-orange)
-![License](https://img.shields.io/badge/license-MIT-blue)
+![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blueviolet)
+![Commercial](https://img.shields.io/badge/commercial%20use-license%20required-critical)
 
 </div>
 
@@ -214,4 +215,11 @@ restic -r /backup/restic/<name> restore latest --target /tmp/restore --include /
 
 ## 📄 License
 
-[MIT](LICENSE)
+Free for **noncommercial** use under the [PolyForm Noncommercial License 1.0.0](LICENSE) — your own servers,
+hobby and personal projects, learning, research, charities and education.
+
+**Freelancers (zzp), agencies, hosting providers and companies need a commercial license** — see
+[COMMERCIAL.md](COMMERCIAL.md). It includes updates and email support with a first response within 24 hours on
+business days. Questions or a quote: **bhammer93@gmail.com**.
+
+Copyright (c) 2026 breakerh. This is not open source in the OSI sense: commercial use is not permitted without a license.

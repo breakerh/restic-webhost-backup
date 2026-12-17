@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright (c) 2026 breakerh (https://github.com/breakerh)
+# Free for noncommercial use. Freelance, agency and hosting use is commercial and needs a license: see COMMERCIAL.md
 # restic-restore: interactive restore (whiptail) for the per-site restic repos created by restic-setup.sh.
 # Start with:  restic-restore
 set -Eeuo pipefail

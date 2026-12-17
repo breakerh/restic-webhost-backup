@@ -31,6 +31,14 @@ and an interactive restore menu included.
 | 🔍 **Site discovery** | DirectAdmin users, Apache/nginx vhosts, a base folder (`/home/www/*`) or manual locations. |
 | 🖥️ **Restore menu** | whiptail TUI: browse snapshots, restore files/folders, import a database dump straight into MariaDB/MySQL. |
 
+## 📸 Screenshots
+
+<p align="center">
+  <img src="docs/img/setup-welcome.webp" alt="restic-setup welcome screen" width="49%">
+  <img src="docs/img/restore-menu.webp" alt="restic-restore: choose a repository" width="49%">
+</p>
+<p align="center"><sub>Left: the setup wizard · Right: the restore menu (<code>restic-restore</code>)</sub></p>
+
 ## 🗺️ How it works
 
 ```mermaid

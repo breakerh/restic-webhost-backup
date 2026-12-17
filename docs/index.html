@@ -68,6 +68,9 @@
   td:first-child { white-space: nowrap; }
   code { font: 13.5px var(--mono); background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
   .note { border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); padding: 14px 18px; border-radius: 0 10px 10px 0; color: var(--text); margin: 22px 0 0; font-size: 15px; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .shots figure { margin: 0; } .shots img { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 12px; }
+  .shots figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
   footer { padding: 36px 0 60px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
   @media (max-width: 760px) {
     .flow { grid-template-columns: 1fr; } .flow .arrow { transform: rotate(90deg); justify-self: center; }
@@ -78,7 +81,7 @@
 <body>
 <nav><div class="wrap">
   <a class="brand" href="#top">restic<b>-</b>directadmin<b>-</b>backup</a>
-  <div class="links"><a href="#features">Features</a><a href="#how">How it works</a><a href="#setup">Setup</a><a href="#restore">Restore</a><a href="#license">License</a><a href="https://github.com/breakerh/restic-webhost-backup">GitHub</a></div>
+  <div class="links"><a href="#features">Features</a><a href="#screens">Screenshots</a><a href="#how">How it works</a><a href="#setup">Setup</a><a href="#restore">Restore</a><a href="#license">License</a><a href="https://github.com/breakerh/restic-webhost-backup">GitHub</a></div>
 </div></nav>
 
 <header class="hero" id="top"><div class="wrap">
@@ -112,6 +115,15 @@ sudo ./restic-setup.sh
     <div class="card"><span class="tag">excludes</span><h3>No cache, no noise</h3><p>WP Rocket, Elementor, LiteSpeed and other caches, backup plugins, logs and mail trash are skipped.</p></div>
     <div class="card"><span class="tag">storage</span><h3>Disk, folder or S3</h3><p>A disk wizard that formats only empty disks after confirmation, plain folders (not advised) and any S3-compatible service.</p></div>
     <div class="card"><span class="tag">restore</span><h3>A real restore menu</h3><p>Browse snapshots, restore files or folders, or import a dump straight into MariaDB/MySQL.</p></div>
+  </div>
+</div></section>
+
+<section id="screens"><div class="wrap">
+  <h2>See it in action</h2>
+  <p class="sub">Both tools are menu-driven in your terminal.</p>
+  <div class="shots">
+    <figure><img src="img/setup-welcome.webp" alt="restic-setup welcome screen" loading="lazy"><figcaption>The setup wizard</figcaption></figure>
+    <figure><img src="img/restore-menu.webp" alt="restic-restore: choose a repository" loading="lazy"><figcaption>The restore menu: pick a site or the database dumps</figcaption></figure>
   </div>
 </div></section>
 

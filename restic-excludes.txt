@@ -1,0 +1,58 @@
+# restic exclude patterns (patronen zonder leading / matchen op elk niveau)
+
+# Logs
+*.log
+*.log.*
+error_log
+debug.log
+php_errorlog
+
+# Algemene cache / tmp / trash
+.cache
+.npm
+.composer/cache
+.local/share/Trash
+.Trash
+.Trash-*
+Maildir/.Trash
+Maildir/.Junk
+node_modules
+/home/*/tmp
+/home/*/backups
+
+# WordPress cache (WP Rocket, Elementor/Divi, LiteSpeed, W3TC, WP Super Cache, Autoptimize, e.d.)
+wp-content/cache
+wp-content/et-cache
+wp-content/litespeed
+wp-content/wpo-cache
+wp-content/wp-rocket-config
+wp-content/uploads/cache
+wp-content/uploads/et_temp
+wp-content/uploads/wpo-plugins-tables-list.json
+wp-content/upgrade
+wp-content/w3tc
+wp-content/autoptimize
+wp-content/uploads/wc-logs
+wp-content/uploads/wpforms/cache
+wp-content/uploads/siteground-optimizer-assets
+wp-content/uploads/breeze
+wp-content/wflogs
+wp-content/ewww
+wp-content/smush-webp
+
+# WordPress backup-plugins (staan dubbel op disk)
+wp-content/updraft
+wp-content/ai1wm-backups
+wp-content/backups
+wp-content/backup-db
+wp-content/backupwordpress-*
+wp-content/uploads/backupbuddy_backups
+wp-content/uploads/backup-*
+wp-content/wpvividbackups
+
+# Overig framework cache
+storage/framework/cache
+storage/framework/views
+storage/logs
+var/cache
+bootstrap/cache

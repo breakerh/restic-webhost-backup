@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+# restic-restore: interactive restore (whiptail) for our per-user restic repos.
+# Start with:  restic-restore
+set -Eeuo pipefail
+
+MNT=/backup
+[[ -r /root/restic/config ]] && . /root/restic/config   # written by restic-setup.sh
+REPO_BASE="$MNT/restic"
+export RESTIC_PASSWORD_FILE="/root/restic/password"
+DB_BACKUP_PREFIX="$MNT/mysql-dumps"
+DEFAULT_ALT_TARGET="$MNT/restore"
+DA_MYSQL_CONF="/usr/local/directadmin/conf/mysql.conf"
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run this as root (sudo restic-restore)." >&2
+  exit 1
+fi
+
+if ! mountpoint -q "$MNT"; then
+  echo "$MNT is not mounted!" >&2
+  exit 1
+fi
+
+if [[ ! -r "$RESTIC_PASSWORD_FILE" ]]; then
+  echo "Cannot read $RESTIC_PASSWORD_FILE" >&2
+  exit 1
+fi
+
+for cmd in restic jq whiptail gzip; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Missing dependency: $cmd  (apt install $cmd)" >&2
+    exit 1
+  fi
+done
+
+TMPDIR_APP="$(mktemp -d /tmp/restic-restore-tui.XXXXXX)"
+trap 'rm -rf "$TMPDIR_APP"' EXIT
+
+msg() {
+  whiptail --title "Restic Restore" --msgbox "$1" 12 76 1>&2
+}
+
+err() {
+  whiptail --title "Restic Restore - ERROR" --msgbox "$1" 14 80 1>&2
+}
+
+confirm() {
+  whiptail --title "Restic Restore" --yesno "$1" 14 80 1>&2
+}
+
+show_log() {
+  local title="$1" file="$2"
+  whiptail --title "$title" --scrolltext --textbox "$file" 28 100 1>&2
+}
+
+human_size() {
+  local bytes="${1:-0}"
+  if command -v numfmt >/dev/null 2>&1; then
+    numfmt --to=iec-i --suffix=B "$bytes" 2>/dev/null || printf '%sB' "$bytes"
+  else
+    printf '%sB' "$bytes"
+  fi
+}
+
+# Choose which repo (a user or _mysql)
+select_repo() {
+  local -a menu=()
+  local d name
+  for d in "$REPO_BASE"/*/; do
+    [[ -f "$d/config" ]] || continue
+    name="$(basename "$d")"
+    if [[ "$name" == "_mysql" ]]; then
+      menu+=("$name" "Database dumps")
+    else
+      menu+=("$name" "/home/$name")
+    fi
+  done
+
+  if ((${#menu[@]} == 0)); then
+    err "No repos found in $REPO_BASE"
+    return 1
+  fi
+
+  whiptail --title "Choose repo" \
+    --menu "Which user / database repo do you want to restore from?" 28 80 20 \
+    "${menu[@]}" 3>&1 1>&2 2>&3
+}
+
+select_snapshot() {
+  local json="$TMPDIR_APP/snapshots.json"
+  local -a menu=()
+  local short time host paths tags desc
+
+  if ! restic snapshots --json >"$json"; then
+    err "Could not load Restic snapshots."
+    return 1
+  fi
+
+  while IFS=$'\t' read -r short time host paths tags; do
+    [[ -n "$short" ]] || continue
+    desc="$time | $host | $paths"
+    [[ -n "$tags" ]] && desc+=" | tags: $tags"
+    menu+=("$short" "$desc")
+  done < <(
+    jq -r '
+      (. // []) | sort_by(.time) | reverse[] |
+      [(.short_id // (.id[0:8])),
+       (.time[0:19] | gsub("T"; " ")),
+       (.hostname // "-"),
+       ((.paths // []) | join(",")),
+       ((.tags // []) | join(","))] | @tsv
+    ' "$json"
+  )
+
+  if ((${#menu[@]} == 0)); then
+    err "No snapshots found in this repo yet (no backup has run for this user)."
+    return 1
+  fi
+
+  whiptail --title "Choose restore point" \
+    --menu "Newest snapshots are shown first." 24 110 16 \
+    "${menu[@]}" 3>&1 1>&2 2>&3
+}
+
+get_node_type() {
+  local snapshot="$1" path="$2" parent
+  if [[ "$path" == "/" ]]; then
+    parent="/"
+  else
+    parent="$(dirname "$path")"
+  fi
+
+  restic ls --json "$snapshot" "$parent" 2>/dev/null \
+    | jq -r --arg p "$path" 'select(.struct_type == "node" and .path == $p) | .type' \
+    | head -n1
+}
+
+restore_original() {
+  local snapshot="$1" path="$2"
+  local drylog="$TMPDIR_APP/dry-run.log"
+  local runlog="$TMPDIR_APP/restore.log"
+
+  if confirm "Run a DRY RUN first?\n\nSnapshot: $snapshot\nPath: $path\nTarget: original location ($path)"; then
+    if restic restore "$snapshot" --target / --include "$path" --dry-run --verbose=2 >"$drylog" 2>&1; then
+      show_log "Dry run: $path" "$drylog"
+    else
+      show_log "Dry run FAILED" "$drylog"
+      return
+    fi
+  fi
+
+  if ! confirm "Restore this item to its ORIGINAL location?\n\n$path\n\nExisting files with the same path may be updated.\nNo --delete will be used."; then
+    return
+  fi
+
+  if restic restore "$snapshot" --target / --include "$path" --verbose=1 >"$runlog" 2>&1; then
+    show_log "Restore completed" "$runlog"
+  else
+    show_log "Restore FAILED" "$runlog"
+  fi
+}
+
+restore_alternate() {
+  local snapshot="$1" path="$2"
+  local target runlog="$TMPDIR_APP/restore-alt.log"
+
+  if ! target=$(whiptail --title "Alternate restore target" \
+    --inputbox "Enter the TARGET ROOT.\n\nExample: $DEFAULT_ALT_TARGET\nSelected $path will then become:\n$DEFAULT_ALT_TARGET$path" \
+    15 90 "$DEFAULT_ALT_TARGET" 3>&1 1>&2 2>&3); then
+    return
+  fi
+
+  [[ -n "$target" ]] || return
+  target="${target%/}"
+  [[ -n "$target" ]] || target="/"
+
+  if ! confirm "Restore to alternate target root?\n\nSnapshot: $snapshot\nSource:   $path\nTarget:   $target$path\n\nThe original location will not be touched."; then
+    return
+  fi
+
+  mkdir -p "$target"
+  if restic restore "$snapshot" --target "$target" --include "$path" --verbose=1 >"$runlog" 2>&1; then
+    show_log "Restore completed" "$runlog"
+  else
+    show_log "Restore FAILED" "$runlog"
+  fi
+}
+
+choose_db_client() {
+  if command -v mariadb >/dev/null 2>&1; then
+    printf '%s\n' "mariadb"
+  elif command -v mysql >/dev/null 2>&1; then
+    printf '%s\n' "mysql"
+  else
+    return 1
+  fi
+}
+
+restore_database() {
+  local snapshot="$1" path="$2"
+  local client dbhost dbport dbname dbuser dbpass base guess cnf escaped
+  local log="$TMPDIR_APP/db-restore.log"
+  local -a rc
+
+  if ! client=$(choose_db_client); then
+    err "No MariaDB/MySQL client found. Install mariadb-client or mysql-client."
+    return
+  fi
+
+  base="$(basename "$path")"
+  guess="${base%.gz}"
+  guess="${guess%.sql}"
+
+  dbhost="localhost"
+  dbport="3306"
+
+  if ! dbname=$(whiptail --title "Database restore" --inputbox "Target database name:" 10 70 "$guess" 3>&1 1>&2 2>&3); then return; fi
+
+  if [[ -r "$DA_MYSQL_CONF" ]] && confirm "Use the DirectAdmin admin credentials (da_admin) for the import?\n\n(No = enter user/password yourself)"; then
+    # shellcheck disable=SC1090
+    dbuser="$(. "$DA_MYSQL_CONF"; printf '%s' "$user")"
+    dbpass="$(. "$DA_MYSQL_CONF"; printf '%s' "$passwd")"
+  else
+    if ! dbuser=$(whiptail --title "Database restore" --inputbox "Database user:" 10 70 "" 3>&1 1>&2 2>&3); then return; fi
+    if ! dbpass=$(whiptail --title "Database restore" --passwordbox "Database password:" 10 70 3>&1 1>&2 2>&3); then return; fi
+  fi
+
+  if [[ -z "$dbname" || -z "$dbuser" ]]; then
+    err "Database name and user are required."
+    dbpass=""
+    return
+  fi
+
+  # Temporary 0600 client config so the password does not appear in process arguments.
+  cnf="$TMPDIR_APP/mysql-client.cnf"
+  umask 077
+  {
+    printf '[client]\n'
+    escaped="$dbhost"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+    printf 'host="%s"\n' "$escaped"
+    printf 'port=%s\n' "$dbport"
+    escaped="$dbuser"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+    printf 'user="%s"\n' "$escaped"
+    escaped="$dbpass"; escaped=${escaped//\\/\\\\}; escaped=${escaped//\"/\\\"}
+    printf 'password="%s"\n' "$escaped"
+  } >"$cnf"
+
+  : >"$log"
+  if ! "$client" --defaults-extra-file="$cnf" --database="$dbname" --execute="SELECT 1;" >/dev/null 2>>"$log"; then
+    dbpass=""
+    rm -f "$cnf"
+    show_log "Database connection FAILED (does database '$dbname' exist?)" "$log"
+    return
+  fi
+
+  if ! confirm "IMPORT DATABASE?\n\nBackup:   $path\nSnapshot: $snapshot\nServer:   $dbhost:$dbport\nDatabase: $dbname\nUser:     $dbuser\n\nThis runs the SQL from the backup against the selected database.\nExisting tables are overwritten (the dump contains DROP TABLE)."; then
+    dbpass=""
+    rm -f "$cnf"
+    return
+  fi
+
+  set +e
+  if [[ "$path" == *.sql.gz ]]; then
+    restic dump "$snapshot" "$path" 2>>"$log" \
+      | gzip -dc 2>>"$log" \
+      | "$client" --defaults-extra-file="$cnf" --database="$dbname" 2>>"$log"
+    rc=("${PIPESTATUS[@]}")
+  elif [[ "$path" == *.sql ]]; then
+    restic dump "$snapshot" "$path" 2>>"$log" \
+      | "$client" --defaults-extra-file="$cnf" --database="$dbname" 2>>"$log"
+    rc=("${PIPESTATUS[@]}")
+  else
+    rc=(99)
+    echo "Unsupported database backup extension: $path" >>"$log"
+  fi
+  set -e
+  dbpass=""
+  rm -f "$cnf"
+
+  local failed=0 code
+  for code in "${rc[@]}"; do
+    if ((code != 0)); then
+      failed=1
+      break
+    fi
+  done
+
+  if ((failed)); then
+    show_log "Database restore FAILED" "$log"
+  else
+    echo "Database restore completed successfully." >>"$log"
+    show_log "Database restore completed" "$log"
+  fi
+}
+
+path_actions() {
+  local snapshot="$1" path="$2" type="$3"
+  local -a actions=(
+    "original" "Restore to original location"
+    "alternate" "Restore to another target root ($DEFAULT_ALT_TARGET)"
+  )
+  local choice
+
+  if [[ "$path" == "$DB_BACKUP_PREFIX/"*.sql || "$path" == "$DB_BACKUP_PREFIX/"*.sql.gz ]]; then
+    actions+=("database" "Import this backup directly into MySQL/MariaDB")
+  fi
+  actions+=("back" "Back")
+
+  while true; do
+    if ! choice=$(whiptail --title "Selected: $path" \
+      --menu "Snapshot: $snapshot\nType: $type" 20 95 10 \
+      "${actions[@]}" 3>&1 1>&2 2>&3); then
+      return
+    fi
+
+    case "$choice" in
+      original) restore_original "$snapshot" "$path" ;;
+      alternate) restore_alternate "$snapshot" "$path" ;;
+      database) restore_database "$snapshot" "$path" ;;
+      back) return ;;
+    esac
+  done
+}
+
+browse_snapshot() {
+  local snapshot="$1" start="$2"
+  local current="/"
+  local listfile="$TMPDIR_APP/ls.jsonl"
+  local choice path type name size mtime desc jump parent
+  local -a menu=()
+  declare -A types=()
+
+  if [[ "$(get_node_type "$snapshot" "$start")" == "dir" ]]; then
+    current="$start"
+  fi
+
+  while true; do
+    : >"$listfile"
+    if ! restic ls --json "$snapshot" "$current" >"$listfile" 2>"$TMPDIR_APP/ls.err"; then
+      err "Could not list $current in snapshot $snapshot.\n\n$(cat "$TMPDIR_APP/ls.err")"
+      current="/"
+      continue
+    fi
+
+    menu=()
+    types=()
+
+    if [[ "$current" != "/" ]]; then
+      menu+=("__SELECT__" "[RESTORE] Select current directory: $current")
+    fi
+    menu+=("__JUMP__" "[PATH] Jump directly to a path")
+    if [[ "$current" != "/" ]]; then
+      menu+=("__UP__" "[..] Go up one directory")
+    fi
+    menu+=("__SNAPSHOTS__" "[BACK] Choose another snapshot")
+
+    while IFS=$'\t' read -r path type name size mtime; do
+      [[ -n "$path" ]] || continue
+      [[ "$path" == "$current" ]] && continue
+      types["$path"]="$type"
+      if [[ "$type" == "dir" ]]; then
+        desc="[DIR]  $name"
+      else
+        desc="[FILE] $name ($(human_size "$size"))"
+      fi
+      [[ -n "$mtime" ]] && desc+="  ${mtime:0:19}"
+      menu+=("$path" "$desc")
+    done < <(
+      jq -rs '
+        map(select(.struct_type == "node")) |
+        sort_by([(.type != "dir"), (.name // "")])[] |
+        [(.path // ""), (.type // ""), (.name // ""), ((.size // 0)|tostring), (.mtime // "")] | @tsv
+      ' "$listfile"
+    )
+
+    if ! choice=$(whiptail --title "Restic browser - $RESTIC_REPOSITORY @ $snapshot" \
+      --menu "Current path: $current" 28 110 20 \
+      "${menu[@]}" 3>&1 1>&2 2>&3); then
+      return 0
+    fi
+
+    case "$choice" in
+      __SNAPSHOTS__)
+        return 0
+        ;;
+      __UP__)
+        parent="$(dirname "$current")"
+        [[ "$parent" == "." ]] && parent="/"
+        current="$parent"
+        ;;
+      __SELECT__)
+        type="$(get_node_type "$snapshot" "$current")"
+        [[ -n "$type" ]] || type="dir"
+        path_actions "$snapshot" "$current" "$type"
+        ;;
+      __JUMP__)
+        if jump=$(whiptail --title "Jump to path" \
+          --inputbox "Enter an absolute path inside this snapshot:" 11 85 "$current" \
+          3>&1 1>&2 2>&3); then
+          [[ "$jump" == /* ]] || jump="/$jump"
+          type="$(get_node_type "$snapshot" "$jump")"
+          if [[ -z "$type" ]]; then
+            err "Path not found in snapshot:\n$jump"
+          elif [[ "$type" == "dir" ]]; then
+            current="$jump"
+          else
+            path_actions "$snapshot" "$jump" "$type"
+          fi
+        fi
+        ;;
+      *)
+        type="${types[$choice]:-}"
+        if [[ "$type" == "dir" ]]; then
+          current="$choice"
+        else
+          path_actions "$snapshot" "$choice" "${type:-file}"
+        fi
+        ;;
+    esac
+  done
+}
+
+main() {
+  local repo snapshot start
+
+  while true; do
+    if ! repo=$(select_repo); then
+      break
+    fi
+    export RESTIC_REPOSITORY="$REPO_BASE/$repo"
+
+    if ! restic cat config >/dev/null 2>"$TMPDIR_APP/repo.err"; then
+      err "Cannot open repo $repo.\n\n$(cat "$TMPDIR_APP/repo.err")"
+      continue
+    fi
+
+    if [[ "$repo" == "_mysql" ]]; then start="$DB_BACKUP_PREFIX/current"; else start="/home/$repo"; fi
+
+    while true; do
+      if ! snapshot=$(select_snapshot); then
+        break
+      fi
+      browse_snapshot "$snapshot" "$start"
+    done
+  done
+}
+
+main "$@"
